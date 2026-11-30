@@ -320,6 +320,8 @@ function perGameSignal(w, resultKind, goals, assists, mvpVoteShare, goalDiff, is
   return resultSignal + statBonus;
 }
 
+const FORM_LENGTH = 5;
+
 function computeRanking(players, games, config) {
   const w = config.weights;
   const DECAY = 0.85; // cada jogo mais antigo pesa 85% do seguinte
@@ -339,6 +341,7 @@ function computeRanking(players, games, config) {
       goals: 0,
       assists: 0,
       mvps: 0,
+      form: [], // resultados em ordem cronológica; no fim fica só os 5 últimos, mais recente primeiro
       perGame: [],
       raw: 0,
       norm: 0,
@@ -374,6 +377,7 @@ function computeRanking(players, games, config) {
         m.losses += 1;
         resultKind = "loss";
       }
+      if (resultKind) m.form.push({ gameId: g.id, date: g.date, label: g.label, kind: resultKind });
       const s = g.stats[pid] || { goals: 0, assists: 0 };
       const goals = Number(s.goals) || 0;
       const assists = Number(s.assists) || 0;
@@ -392,6 +396,10 @@ function computeRanking(players, games, config) {
       const conceded = inA ? scoreB : inB ? scoreA : 0;
       m.perGame.push(perGameSignal(w, resultKind, goals, assists, mvpVoteShare, goalDiff, isGK, conceded));
     });
+  });
+
+  Object.values(map).forEach((r) => {
+    r.form = r.form.slice(-FORM_LENGTH).reverse();
   });
 
   // Jogos até o score de um jogador deixar de ser suavizado (configurável em
@@ -599,6 +607,133 @@ function within(dateStr, from, to) {
   return true;
 }
 
+const MONTH_NAMES_PT = [
+  "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+  "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+];
+
+// Datas são ISO (YYYY-MM-DD), por isso comparar como texto funciona; dia 31 serve de limite para qualquer mês.
+function periodBounds(mode, year, month) {
+  if (mode === "year") return { from: `${year}-01-01`, to: `${year}-12-31` };
+  const mm = String(month).padStart(2, "0");
+  return { from: `${year}-${mm}-01`, to: `${year}-${mm}-31` };
+}
+
+// Sem jogos anteriores ao período, o jogador parte do meio da escala (é para lá que a suavização o puxa).
+const NEWCOMER_BASELINE_SCORE = 5;
+const MIN_IMPROVEMENT = 0.05;
+
+function computePeriodAwards(players, games, config, from, to) {
+  const finished = games.filter((g) => g.status === "finalizado");
+  const inPeriod = finished.filter((g) => within(g.date, from, to));
+  const periodMap = computeRanking(players, inPeriod, config);
+  const beforeMap = computeRanking(players, finished.filter((g) => g.date < from), config);
+  const afterMap = computeRanking(players, finished.filter((g) => g.date <= to), config);
+
+  const positionsOf = (map) => {
+    const pos = {};
+    Object.values(map)
+      .filter((r) => r.games > 0)
+      .sort((a, b) => b.norm - a.norm || b.games - a.games)
+      .forEach((r, i) => {
+        pos[r.id] = i + 1;
+      });
+    return pos;
+  };
+  const posBefore = positionsOf(beforeMap);
+  const posAfter = positionsOf(afterMap);
+
+  const rows = players
+    .filter((p) => periodMap[p.id].games > 0)
+    .map((p) => {
+      const hadGames = beforeMap[p.id].games > 0;
+      const scoreBefore = hadGames ? beforeMap[p.id].norm : null;
+      const scoreAfter = afterMap[p.id].norm;
+      return {
+        player: p,
+        goals: periodMap[p.id].goals,
+        assists: periodMap[p.id].assists,
+        mvps: periodMap[p.id].mvps,
+        scoreBefore,
+        scoreAfter,
+        delta: scoreAfter - (hadGames ? scoreBefore : NEWCOMER_BASELINE_SCORE),
+        posBefore: posBefore[p.id] || null,
+        posAfter: posAfter[p.id] || null,
+      };
+    });
+
+  const rankBy = (key, min) => {
+    const sorted = rows
+      .filter((r) => r[key] > min)
+      .sort((a, b) => b[key] - a[key] || a.player.name.localeCompare(b.player.name));
+    const winnerCount = sorted.filter((r) => Math.abs(r[key] - sorted[0][key]) < 1e-9).length;
+    return { key, rows: sorted, winnerCount };
+  };
+
+  return {
+    gamesCount: inPeriod.length,
+    scorers: rankBy("goals", 0),
+    assisters: rankBy("assists", 0),
+    mvps: rankBy("mvps", 0),
+    improvers: rankBy("delta", MIN_IMPROVEMENT),
+  };
+}
+
+const FORM_KIND_UI = {
+  win: { letter: "V", cls: "formWin" },
+  draw: { letter: "E", cls: "formDraw" },
+  loss: { letter: "D", cls: "formLoss" },
+};
+
+function FormBoxes({ form, onSelect, showLabel }) {
+  return (
+    <span className="formRow">
+      {showLabel && <span className="formLabel">Forma:</span>}
+      {form.map((f) => (
+        <button
+          key={f.gameId}
+          type="button"
+          className={"formBox " + FORM_KIND_UI[f.kind].cls}
+          title={`${f.label || "Jogo"} · ${formatDatePT(f.date)}`}
+          onClick={() => onSelect(f.gameId)}
+        >
+          {FORM_KIND_UI[f.kind].letter}
+        </button>
+      ))}
+    </span>
+  );
+}
+
+function AwardCard({ title, subtitle, award, formatValue, detailOf, emptyText }) {
+  const shown = award.rows.slice(0, Math.max(3, award.winnerCount));
+  return (
+    <div className="awardCard">
+      <div className="awardTitle">{title}</div>
+      <div className="awardSub">{subtitle}</div>
+      {shown.length === 0 ? (
+        <p className="emptyState">{emptyText}</p>
+      ) : (
+        <ul className="awardList">
+          {shown.map((r, i) => {
+            const winner = i < award.winnerCount;
+            return (
+              <li key={r.player.id} className={"awardRow" + (winner ? " awardRowWinner" : "")}>
+                <span className="awardPos">{winner ? "★" : i + 1}</span>
+                <PlayerAvatar photo={r.player.photo} size={winner ? 44 : 28} alt={r.player.name} />
+                <span className="awardName">
+                  {r.player.name}
+                  {detailOf && <span className="awardDetail">{detailOf(r)}</span>}
+                </span>
+                <span className="awardValue">{formatValue(r[award.key])}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   return (
     <ErrorBoundary>
@@ -628,6 +763,16 @@ function AppRoot() {
   const [rankingView, setRankingView] = useState("reduzido"); //"full" - toggle to show full ranking
   const [rankingNameCompressed, setRankingNameCompressed] = useState(false);
 
+  // Por defeito mostra o mês anterior ao atual.
+  const [awardsMode, setAwardsMode] = useState("month"); // "month" | "year"
+  const [awardsYear, setAwardsYear] = useState(() => {
+    const d = new Date();
+    return d.getMonth() === 0 ? d.getFullYear() - 1 : d.getFullYear();
+  });
+  const [awardsMonth, setAwardsMonth] = useState(() => {
+    const m = new Date().getMonth();
+    return m === 0 ? 12 : m;
+  });
   const [filters, setFilters] = useState({
     from: "",
     to: "",
@@ -1013,6 +1158,27 @@ function AppRoot() {
 
   const sortedGames = [...games].sort((a, b) => (a.date < b.date ? 1 : -1));
 
+  function goToGame(gameId) {
+    setTab("jogos");
+    setOpenGameId(gameId);
+    setTimeout(() => {
+      const el = document.getElementById("game-" + gameId);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 80);
+  }
+
+  let awards = null;
+  let awardsTitle = "";
+  const monthsWithGames = new Set();
+  if (tab === "destaques") {
+    const { from, to } = periodBounds(awardsMode, awardsYear, awardsMonth);
+    awards = computePeriodAwards(players, games, config, from, to);
+    awardsTitle =
+      awardsMode === "year" ? `Destaques de ${awardsYear}` : `${MONTH_NAMES_PT[awardsMonth - 1]} ${awardsYear}`;
+    games.forEach((g) => {
+      if (g.status === "finalizado") monthsWithGames.add(g.date.slice(0, 7));
+    });
+  }
   return (
     <div className="app">
       <style>{styles}</style>
@@ -1025,6 +1191,7 @@ function AppRoot() {
       <nav className="nav">
         {[
           ["ranking", "Ranking"],
+          ["destaques", "Destaques"],
           ["jogos", "Jogos"],
           ["estatisticas", "Estatísticas"],
           ["jogadores", "Jogadores"],
@@ -1240,6 +1407,7 @@ function AppRoot() {
                     <th>Golos</th>
                     <th>Assist.</th>
                     <th>MVP</th>
+                    <th>Forma</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1271,18 +1439,21 @@ function AppRoot() {
                       <td>{r.goals}</td>
                       <td>{r.assists}</td>
                       <td>{r.mvps}</td>
+                      <td>
+                        <FormBoxes form={r.form} onSelect={goToGame} />
+                      </td>
                     </tr>
                   ))}
                   {ranking.length === 0 && (
                     <tr>
-                      <td colSpan={13} className="emptyState">
+                      <td colSpan={14} className="emptyState">
                         Ainda não há jogadores.
                       </td>
                     </tr>
                   )}
                   {ranking.length > 0 && displayedRanking.length === 0 && (
                     <tr>
-                      <td colSpan={13} className="emptyState">
+                      <td colSpan={14} className="emptyState">
                         Ainda nenhum jogador atingiu o mínimo de {reducedRankingMinGames} jogos.
                       </td>
                     </tr>
@@ -1334,6 +1505,11 @@ function AppRoot() {
                       <span><b>{r.assists}</b> assist.</span>
                       <span><b>{r.mvps}</b> MVP</span>
                     </div>
+                    {r.form.length > 0 && (
+                      <div className="rankingCardForm">
+                        <FormBoxes form={r.form} onSelect={goToGame} showLabel />
+                      </div>
+                    )}
                   </li>
                 ))}
                 {ranking.length === 0 && <li className="emptyState">Ainda não há jogadores.</li>}
@@ -1344,6 +1520,99 @@ function AppRoot() {
                 )}
               </ul>
             )}
+          </section>
+        )}
+
+        {tab === "destaques" && awards && (
+          <section className="panel">
+            <h2>Destaques</h2>
+            <div className="card">
+              <div className="presetRow">
+                <button
+                  className={"btn btnGhost" + (awardsMode === "month" ? " btnToggleActive" : "")}
+                  onClick={() => setAwardsMode("month")}
+                >
+                  Por mês
+                </button>
+                <button
+                  className={"btn btnGhost" + (awardsMode === "year" ? " btnToggleActive" : "")}
+                  onClick={() => setAwardsMode("year")}
+                >
+                  Por ano
+                </button>
+              </div>
+              <div className="awardsYearRow">
+                <button className="btn btnGhost btnTiny" onClick={() => setAwardsYear((y) => y - 1)} aria-label="Ano anterior">
+                  ‹
+                </button>
+                <span className="awardsYear">{awardsYear}</span>
+                <button className="btn btnGhost btnTiny" onClick={() => setAwardsYear((y) => y + 1)} aria-label="Ano seguinte">
+                  ›
+                </button>
+              </div>
+              {awardsMode === "month" && (
+                <div className="monthGrid">
+                  {MONTH_NAMES_PT.map((name, i) => {
+                    const key = `${awardsYear}-${String(i + 1).padStart(2, "0")}`;
+                    return (
+                      <button
+                        key={key}
+                        className={
+                          "monthBtn" +
+                          (awardsMonth === i + 1 ? " monthBtnActive" : "") +
+                          (monthsWithGames.has(key) ? "" : " monthBtnEmpty")
+                        }
+                        onClick={() => setAwardsMonth(i + 1)}
+                      >
+                        {name.slice(0, 3)}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <h3>{awardsTitle}</h3>
+            <p className="hint">
+              {awards.gamesCount === 0
+                ? "Sem jogos finalizados neste período."
+                : `${awards.gamesCount} ${awards.gamesCount === 1 ? "jogo" : "jogos"} neste período.`}
+            </p>
+
+            <div className="awardsGrid">
+              <AwardCard
+                title="Jogador do período"
+                subtitle="Maior subida de score"
+                award={awards.improvers}
+                formatValue={(v) => `+${v.toFixed(1)}`}
+                detailOf={(r) =>
+                  `${r.scoreBefore == null ? "novo" : r.scoreBefore.toFixed(1)} → ${r.scoreAfter.toFixed(1)}` +
+                  ` · ${r.posBefore ? "#" + r.posBefore : "—"} → #${r.posAfter}`
+                }
+                emptyText="Ninguém subiu de score."
+              />
+              <AwardCard
+                title="Melhor marcador"
+                subtitle="Mais golos"
+                award={awards.scorers}
+                formatValue={(v) => `${v} ${v === 1 ? "golo" : "golos"}`}
+                emptyText="Sem golos registados."
+              />
+              <AwardCard
+                title="Melhor assistente"
+                subtitle="Mais assistências"
+                award={awards.assisters}
+                formatValue={(v) => `${v} assist.`}
+                emptyText="Sem assistências registadas."
+              />
+              <AwardCard
+                title="MVP do período"
+                subtitle="Mais prémios de MVP"
+                award={awards.mvps}
+                formatValue={(v) => `${v} MVP`}
+                emptyText="Sem MVPs atribuídos."
+              />
+            </div>
           </section>
         )}
 
@@ -1753,7 +2022,7 @@ function GameCard(props) {
     }
 
     return (
-      <li className="gameCard">
+      <li className="gameCard" id={"game-" + g.id}>
         <div className="gameCardHeader" onClick={onToggleOpen}>
           <div>
             <strong>{g.label || formatDatePT(g.date)}</strong>{" "}
@@ -1797,6 +2066,7 @@ function GameCard(props) {
                         <PlayerAvatar photo={p.photo} size={24} alt={p.name} />
                         {p.name}
                         {p.isGK && <span className="tagGK">GR</span>}
+                        {p.isInjured && <span className="tagInjured" title="Lesionado">✚</span>}
                       </label>
                     </li>
                   ))}
@@ -2643,6 +2913,63 @@ html, body {
   font-weight: 700;
   margin-left: 0.3rem;
 }
+
+.formRow { display: inline-flex; align-items: center; gap: 0.25rem; }
+.formLabel { color: #93A399; font-size: 0.72rem; margin-right: 0.2rem; }
+.formBox {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  font-family: 'Inter', sans-serif;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  cursor: pointer;
+}
+.formBox:hover { filter: brightness(1.15); }
+.formWin { background: #2E9B5A; color: #fff; }
+.formDraw { background: #E8C23D; color: #2A2200; }
+.formLoss { background: #D6483F; color: #fff; }
+.rankingCardForm { margin-top: 0.45rem; }
+
+.gameCard { scroll-margin-top: 4rem; }
+
+.btnToggleActive { border-color: #E8A33D; color: #E8A33D; }
+.awardsYearRow { display: flex; align-items: center; gap: 0.75rem; margin: 0.9rem 0 0.2rem; }
+.awardsYear { font-family: 'Bebas Neue', sans-serif; font-size: 1.5rem; color: #F2EFE4; min-width: 3.5rem; text-align: center; }
+.monthGrid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 0.4rem; margin-top: 0.6rem; }
+.monthBtn {
+  background: #14211D;
+  border: 1px solid #2A3831;
+  color: #F2EFE4;
+  border-radius: 4px;
+  padding: 0.5rem 0;
+  font-family: 'Inter', sans-serif;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.monthBtn:hover { border-color: #E8A33D; }
+.monthBtnEmpty { color: #6E7D73; }
+.monthBtnActive { background: #E8A33D; border-color: #E8A33D; color: #14211D; }
+@media (max-width: 480px) { .monthGrid { grid-template-columns: repeat(4, 1fr); } }
+
+.awardsGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.9rem; }
+.awardCard { background: #1C2A24; border: 1px solid #2A3831; border-radius: 6px; padding: 1rem; }
+.awardTitle { font-family: 'Bebas Neue', sans-serif; font-size: 1.25rem; letter-spacing: 0.03em; color: #E8A33D; }
+.awardSub { color: #93A399; font-size: 0.75rem; margin-bottom: 0.6rem; }
+.awardList { list-style: none; margin: 0; padding: 0; }
+.awardRow { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0; border-top: 1px dashed #2A3831; color: #B7C4BB; font-size: 0.85rem; }
+.awardRow:first-child { border-top: none; }
+.awardRowWinner { color: #F2EFE4; font-weight: 600; font-size: 1rem; }
+.awardPos { width: 1.2rem; text-align: center; color: #6E7D73; flex-shrink: 0; }
+.awardRowWinner .awardPos { color: #E8A33D; }
+.awardName { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.awardDetail { color: #93A399; font-size: 0.7rem; font-weight: 400; }
+.awardValue { font-family: 'Bebas Neue', sans-serif; font-size: 1.15rem; color: #E8A33D; white-space: nowrap; }
 
 .tagInactive {
   background: #354A40;

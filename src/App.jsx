@@ -1581,7 +1581,7 @@ function AppRoot() {
 
             <div className="awardsGrid">
               <AwardCard
-                title="Jogador do período"
+                title="Pino do mês"
                 subtitle="Maior subida de score"
                 award={awards.improvers}
                 formatValue={(v) => `+${v.toFixed(1)}`}

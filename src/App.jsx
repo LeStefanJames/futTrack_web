@@ -402,16 +402,14 @@ function computeRanking(players, games, config) {
     r.form = r.form.slice(-FORM_LENGTH).reverse();
   });
 
-  // Jogos até o score de um jogador deixar de ser suavizado (configurável em
-  // Configurações, "Jogos até estabilizar"). Abaixo de 60% desse valor a
-  // suavização é forte; entre esse ponto e o total, é ligeira; a partir daí,
-  // o valor real do jogador é usado diretamente, sem suavização nenhuma.
+  // Suavização contínua pelo nº de jogos ("Jogos até estabilizar" em
+  // Configurações): confiança = n / (n + K). Nunca chega a 100%, por isso
+  // quem tem mais jogos tem sempre mais confiança no seu valor real do que
+  // quem tem poucos, mesmo acima do limiar "estável".
   const confGames = Math.max(1, config.confidenceGames || 5);
-  const softGames = Math.max(0.5, confGames * 0.6);
+  const shrinkK = confGames * 0.6;
   function gameConfidence(played) {
-    if (played >= confGames) return 1;
-    if (played <= softGames) return (played / softGames) * 0.5;
-    return 0.5 + ((played - softGames) / (confGames - softGames)) * 0.5;
+    return played / (played + shrinkK);
   }
 
   // Média ponderada por recência (jogos recentes pesam mais que os antigos).
@@ -429,9 +427,10 @@ function computeRanking(players, games, config) {
   });
   if (withGames.length === 0) return map;
 
-  // Com poucos jogos, puxa o valor para a média do GRUPO (não para um número
-  // fixo) — a suavização reflete sempre o nível real deste grupo de jogadores.
-  const poolMean = withGames.reduce((s, r) => s + r.raw, 0) / withGames.length;
+  // Puxa o valor para a média do GRUPO (não para um número fixo), ponderada
+  // por jogos — quem jogou 1 jogo não conta tanto como quem jogou 15.
+  const totalPlayed = withGames.reduce((s, r) => s + r.games, 0);
+  const poolMean = withGames.reduce((s, r) => s + r.raw * r.games, 0) / totalPlayed;
   withGames.forEach((r) => {
     const confidence = gameConfidence(r.games);
     r.smoothed = confidence * r.raw + (1 - confidence) * poolMean;
@@ -679,6 +678,94 @@ function computePeriodAwards(players, games, config, from, to) {
   };
 }
 
+const STREAK_DEFS = [
+  { key: "wins", title: "Maior sequência de vitórias", test: (c) => c.kind === "win" },
+  { key: "scoring", title: "Maior sequência de jogos a marcar", test: (c) => c.goals > 0 },
+  { key: "assisting", title: "Maior sequência de jogos a assistir", test: (c) => c.assists > 0 },
+  { key: "mvp", title: "Jogos consecutivos MVP", test: (c) => c.isMvp },
+];
+
+// Sequências contam só os jogos em que o jogador foi convocado (faltar a uma segunda não quebra a sequência).
+function computeStreaks(players, games) {
+  const finished = games
+    .filter((g) => g.status === "finalizado")
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+
+  const perPlayer = {};
+  players.forEach((p) => {
+    perPlayer[p.id] = {};
+    STREAK_DEFS.forEach((d) => {
+      perPlayer[p.id][d.key] = { best: 0, current: 0 };
+    });
+  });
+
+  finished.forEach((g) => {
+    const result = gameResult(g);
+    const mvpWinners = computeMvpWinners(g);
+    g.convocados.forEach((pid) => {
+      if (!perPlayer[pid]) return;
+      const inA = g.teamA.includes(pid);
+      const inB = g.teamB.includes(pid);
+      const won = (result === "A" && inA) || (result === "B" && inB);
+      const s = g.stats[pid] || {};
+      const ctx = {
+        kind: won ? "win" : "other",
+        goals: Number(s.goals) || 0,
+        assists: Number(s.assists) || 0,
+        isMvp: mvpWinners.includes(pid),
+      };
+      STREAK_DEFS.forEach((d) => {
+        const st = perPlayer[pid][d.key];
+        st.current = d.test(ctx) ? st.current + 1 : 0;
+        if (st.current > st.best) st.best = st.current;
+      });
+    });
+  });
+
+  const out = {};
+  STREAK_DEFS.forEach((d) => {
+    const pick = (field) => {
+      const rows = players
+        .map((p) => ({ player: p, value: perPlayer[p.id][d.key][field] }))
+        .filter((r) => r.value > 0);
+      const max = rows.reduce((m, r) => Math.max(m, r.value), 0);
+      return { value: max, holders: rows.filter((r) => r.value === max).map((r) => r.player) };
+    };
+    out[d.key] = { best: pick("best"), current: pick("current") };
+  });
+  return out;
+}
+
+function StreakCard({ title, streak }) {
+  const block = (label, entry) => (
+    <div className="streakBlock">
+      <div className="streakLabel">{label}</div>
+      {entry.value === 0 ? (
+        <div className="streakEmpty">—</div>
+      ) : (
+        <div className="streakRow">
+          <span className="streakValue">{entry.value}</span>
+          <span className="streakHolders">
+            {entry.holders.map((p) => (
+              <span key={p.id} className="streakHolder">
+                <PlayerAvatar photo={p.photo} size={28} alt={p.name} />
+                {p.name}
+              </span>
+            ))}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+  return (
+    <div className="awardCard">
+      <div className="awardTitle">{title}</div>
+      {block("Recorde de sempre", streak.best)}
+      {block("Sequência atual mais longa", streak.current)}
+    </div>
+  );
+}
+
 const FORM_KIND_UI = {
   win: { letter: "V", cls: "formWin" },
   draw: { letter: "E", cls: "formDraw" },
@@ -747,6 +834,7 @@ function AppRoot() {
   const [loaded, setLoaded] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [tab, setTab] = useState("ranking");
+  const [tabBeforeConfig, setTabBeforeConfig] = useState("ranking");
 
   const [newPlayerName, setNewPlayerName] = useState("");
   const [newPlayerGK, setNewPlayerGK] = useState(false);
@@ -1167,6 +1255,13 @@ function AppRoot() {
     }, 80);
   }
 
+  function openConfig() {
+    if (tab !== "config") setTabBeforeConfig(tab);
+    setTab("config");
+  }
+
+  const streaks = tab === "streaks" ? computeStreaks(players, games) : null;
+
   let awards = null;
   let awardsTitle = "";
   const monthsWithGames = new Set();
@@ -1184,6 +1279,26 @@ function AppRoot() {
       <style>{styles}</style>
 
       <header className="header">
+        {tab === "config" && (
+          <button
+            className="headerIconBtn headerIconLeft"
+            onClick={() => setTab(tabBeforeConfig)}
+            aria-label="Voltar"
+            title="Voltar"
+          >
+            ←
+          </button>
+        )}
+        {tab !== "config" && (
+          <button
+            className="headerIconBtn headerIconRight"
+            onClick={openConfig}
+            aria-label="Configurações"
+            title="Configurações"
+          >
+            ⚙
+          </button>
+        )}
         <div className="wordmark">Futebol das Segundas</div>
         <div className="tagline">v2 — toda a segunda, um jogo. aqui fica o registo.</div>
       </header>
@@ -1194,8 +1309,8 @@ function AppRoot() {
           ["destaques", "Destaques"],
           ["jogos", "Jogos"],
           ["estatisticas", "Estatísticas"],
+          ["streaks", "Streaks"],
           ["jogadores", "Jogadores"],
-          ["config", "Configurações"],
         ].map(([id, label]) => (
           <button
             key={id}
@@ -1581,7 +1696,7 @@ function AppRoot() {
 
             <div className="awardsGrid">
               <AwardCard
-                title="Pino do mês"
+                title="Jogador do período"
                 subtitle="Maior subida de score"
                 award={awards.improvers}
                 formatValue={(v) => `+${v.toFixed(1)}`}
@@ -1612,6 +1727,20 @@ function AppRoot() {
                 formatValue={(v) => `${v} MVP`}
                 emptyText="Sem MVPs atribuídos."
               />
+            </div>
+          </section>
+        )}
+
+        {tab === "streaks" && streaks && (
+          <section className="panel">
+            <h2>Streaks</h2>
+            <p className="hint">
+              Sequências de todos os tempos, contadas só nos jogos em que cada jogador foi convocado.
+            </p>
+            <div className="awardsGrid">
+              {STREAK_DEFS.map((d) => (
+                <StreakCard key={d.key} title={d.title} streak={streaks[d.key]} />
+              ))}
             </div>
           </section>
         )}
@@ -1799,9 +1928,9 @@ function AppRoot() {
 
               <h3>Estabilização do ranking</h3>
               <p className="hint">
-                Com poucos jogos, o score de um jogador é puxado para o meio da tabela (5) em vez de
-                saltar logo para 10 ou 0 — evita vários "10" artificiais nas primeiras semanas. Este
-                número define ao fim de quantos jogos o score passa a refletir 100% o desempenho real.
+                O score de um jogador é puxado para a média do grupo, tanto mais quanto menos jogos tiver —
+                evita "10" artificiais com 1-2 jogos e dá vantagem a quem joga mais. Este número define a
+                rapidez com que o score passa a refletir o desempenho real (mais jogos = mais lento).
               </p>
               <div className="field" style={{ maxWidth: "220px", marginBottom: "1rem" }}>
                 <label>Jogos até estabilizar</label>
@@ -2573,7 +2702,23 @@ html, body {
 .header {
   padding: 2rem 1.5rem 1rem 1.5rem;
   border-bottom: 1px solid #2A3831;
+  position: relative;
 }
+
+.headerIconBtn {
+  position: absolute;
+  top: 0.75rem;
+  background: none;
+  border: none;
+  color: #93A399;
+  font-size: 1.6rem;
+  line-height: 1;
+  padding: 0.35rem 0.5rem;
+  cursor: pointer;
+}
+.headerIconBtn:hover { color: #E8A33D; }
+.headerIconLeft { left: 0.75rem; }
+.headerIconRight { right: 0.75rem; }
 
 .wordmark {
   font-family: 'Bebas Neue', sans-serif;
@@ -2970,6 +3115,14 @@ html, body {
 .awardName { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .awardDetail { color: #93A399; font-size: 0.7rem; font-weight: 400; }
 .awardValue { font-family: 'Bebas Neue', sans-serif; font-size: 1.15rem; color: #E8A33D; white-space: nowrap; }
+
+.streakBlock { padding: 0.5rem 0; border-top: 1px dashed #2A3831; }
+.streakLabel { color: #93A399; font-size: 0.72rem; margin-bottom: 0.3rem; }
+.streakRow { display: flex; align-items: center; gap: 0.75rem; }
+.streakValue { font-family: 'Bebas Neue', sans-serif; font-size: 2rem; color: #E8A33D; line-height: 1; min-width: 2rem; text-align: center; }
+.streakHolders { display: flex; flex-direction: column; gap: 0.3rem; color: #F2EFE4; font-size: 0.95rem; font-weight: 600; }
+.streakHolder { display: flex; align-items: center; gap: 0.5rem; }
+.streakEmpty { color: #6E7D73; }
 
 .tagInactive {
   background: #354A40;

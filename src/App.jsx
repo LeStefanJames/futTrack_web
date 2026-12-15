@@ -64,7 +64,7 @@ const RANKING_MOBILE_LAYOUT = "cards"; // "frozen" | "cards"
 
 // Nos cartões do Ranking, mostra o nome do emblema ao lado do emoji (true)
 // ou só o emoji (false). Ver LEIA-ME-EMBLEMAS.txt.
-const SHOW_BADGE_NAME_ON_CARD = true;
+const SHOW_BADGE_NAME_ON_CARD = false;
 
 // Inputs com estado local: enquanto escreves, só o próprio campo re-renderiza
 // (rápido). O valor só é gravado na app (e na rede) quando sais do campo —
@@ -686,25 +686,25 @@ const STREAK_DEFS = [
   {
     key: "wins",
     title: "Maior sequência de vitórias",
-    badge: { emoji: "🚜", name: "Rolo Compressor" },
+    badge: { emoji: "🚜", name: "Prémio Hulk" },
     test: (c) => c.kind === "win",
   },
   {
     key: "scoring",
     title: "Maior sequência de jogos a marcar",
-    badge: { emoji: "🎯", name: "Matador de Serviço" },
+    badge: { emoji: "🎯", name: "Prémio Jackson Marinez" },
     test: (c) => c.goals > 0,
   },
   {
     key: "assisting",
     title: "Maior sequência de jogos a assistir",
-    badge: { emoji: "🍽️", name: "Empregado de Mesa" },
+    badge: { emoji: "🎩", name: "Empregado de Mesa" },
     test: (c) => c.assists > 0,
   },
   {
     key: "losses",
     title: "Maior sequência de derrotas",
-    badge: { emoji: "💩", name: "Saco de Pancada" },
+    badge: { emoji: "🤕", name: "Saco do Porrada" },
     test: (c) => c.kind === "loss",
   },
 ];
@@ -819,8 +819,8 @@ function StreakCard({ def, streak }) {
           <div className="streakCardBadgeName">{def.badge.name}</div>
         </div>
       </div>
-      {block("Recorde de sempre", streak.best)}
-      {block("Sequência atual mais longa", streak.current)}
+      {block("All time", streak.best)}
+      {block("Sequência atual", streak.current)}
     </div>
   );
 }

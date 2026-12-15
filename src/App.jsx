@@ -62,6 +62,10 @@ function normalizeConfig(rawConfig) {
 // recarrega a página para experimentar o outro.
 const RANKING_MOBILE_LAYOUT = "cards"; // "frozen" | "cards"
 
+// Nos cartões do Ranking, mostra o nome do emblema ao lado do emoji (true)
+// ou só o emoji (false). Ver LEIA-ME-EMBLEMAS.txt.
+const SHOW_BADGE_NAME_ON_CARD = true;
+
 // Inputs com estado local: enquanto escreves, só o próprio campo re-renderiza
 // (rápido). O valor só é gravado na app (e na rede) quando sais do campo —
 // evita gravar e recalcular tudo a cada tecla, que estava a causar lentidão
@@ -268,7 +272,7 @@ const STAT_CORRECTION_CAP = 0.4;
 // (um "crack" não deve empurrar os outros bons jogadores para perto da média
 // só por ser ainda melhor); abaixo da média mantém-se a curva mais suave.
 const RATING_CURVE_STEEPNESS_BELOW_AVG = 0.55;
-const RATING_CURVE_STEEPNESS_ABOVE_AVG = 1.5;
+const RATING_CURVE_STEEPNESS_ABOVE_AVG = 0.9;
 
 // Guarda-redes quase não marcam/assistem, por isso cada golo/assistência seu
 // vale bem mais do que o de um jogador de linha.
@@ -407,7 +411,7 @@ function computeRanking(players, games, config) {
   // quem tem mais jogos tem sempre mais confiança no seu valor real do que
   // quem tem poucos, mesmo acima do limiar "estável".
   const confGames = Math.max(1, config.confidenceGames || 5);
-  const shrinkK = confGames * 0.6;
+  const shrinkK = confGames * 1.2;
   function gameConfidence(played) {
     return played / (played + shrinkK);
   }
@@ -679,11 +683,46 @@ function computePeriodAwards(players, games, config, from, to) {
 }
 
 const STREAK_DEFS = [
-  { key: "wins", title: "Maior sequência de vitórias", test: (c) => c.kind === "win" },
-  { key: "scoring", title: "Maior sequência de jogos a marcar", test: (c) => c.goals > 0 },
-  { key: "assisting", title: "Maior sequência de jogos a assistir", test: (c) => c.assists > 0 },
-  { key: "mvp", title: "Jogos consecutivos MVP", test: (c) => c.isMvp },
+  {
+    key: "wins",
+    title: "Maior sequência de vitórias",
+    badge: { emoji: "🚜", name: "Rolo Compressor" },
+    test: (c) => c.kind === "win",
+  },
+  {
+    key: "scoring",
+    title: "Maior sequência de jogos a marcar",
+    badge: { emoji: "🎯", name: "Matador de Serviço" },
+    test: (c) => c.goals > 0,
+  },
+  {
+    key: "assisting",
+    title: "Maior sequência de jogos a assistir",
+    badge: { emoji: "🍽️", name: "Empregado de Mesa" },
+    test: (c) => c.assists > 0,
+  },
+  {
+    key: "losses",
+    title: "Maior sequência de derrotas",
+    badge: { emoji: "💩", name: "Saco de Pancada" },
+    test: (c) => c.kind === "loss",
+  },
 ];
+
+// Um emblema só é atribuído a recordes de pelo menos este tamanho.
+const MIN_BADGE_STREAK = 2;
+
+// Emblemas que cada jogador tem: só quem bateu o recorde de sempre primeiro (empatar não chega).
+function computeBadgesByPlayer(streaks) {
+  const byPlayer = {};
+  STREAK_DEFS.forEach((d) => {
+    const best = streaks[d.key].best;
+    if (best.value < MIN_BADGE_STREAK || !best.badgeHolder) return;
+    const p = best.badgeHolder;
+    (byPlayer[p.id] = byPlayer[p.id] || []).push({ ...d.badge, key: d.key, value: best.value, title: d.title });
+  });
+  return byPlayer;
+}
 
 // Sequências contam só os jogos em que o jogador foi convocado (faltar a uma segunda não quebra a sequência).
 function computeStreaks(players, games) {
@@ -695,29 +734,31 @@ function computeStreaks(players, games) {
   players.forEach((p) => {
     perPlayer[p.id] = {};
     STREAK_DEFS.forEach((d) => {
-      perPlayer[p.id][d.key] = { best: 0, current: 0 };
+      perPlayer[p.id][d.key] = { best: 0, current: 0, bestAt: 0 };
     });
   });
 
-  finished.forEach((g) => {
+  finished.forEach((g, gameIdx) => {
     const result = gameResult(g);
-    const mvpWinners = computeMvpWinners(g);
     g.convocados.forEach((pid) => {
       if (!perPlayer[pid]) return;
       const inA = g.teamA.includes(pid);
       const inB = g.teamB.includes(pid);
       const won = (result === "A" && inA) || (result === "B" && inB);
+      const lost = (result === "A" && inB) || (result === "B" && inA);
       const s = g.stats[pid] || {};
       const ctx = {
-        kind: won ? "win" : "other",
+        kind: won ? "win" : lost ? "loss" : "other",
         goals: Number(s.goals) || 0,
         assists: Number(s.assists) || 0,
-        isMvp: mvpWinners.includes(pid),
       };
       STREAK_DEFS.forEach((d) => {
         const st = perPlayer[pid][d.key];
         st.current = d.test(ctx) ? st.current + 1 : 0;
-        if (st.current > st.best) st.best = st.current;
+        if (st.current > st.best) {
+          st.best = st.current;
+          st.bestAt = gameIdx;
+        }
       });
     });
   });
@@ -726,17 +767,29 @@ function computeStreaks(players, games) {
   STREAK_DEFS.forEach((d) => {
     const pick = (field) => {
       const rows = players
-        .map((p) => ({ player: p, value: perPlayer[p.id][d.key][field] }))
+        .map((p) => ({ player: p, value: perPlayer[p.id][d.key][field], at: perPlayer[p.id][d.key].bestAt }))
         .filter((r) => r.value > 0);
       const max = rows.reduce((m, r) => Math.max(m, r.value), 0);
-      return { value: max, holders: rows.filter((r) => r.value === max).map((r) => r.player) };
+      const holders = rows.filter((r) => r.value === max);
+      // Quem chegou primeiro ao valor máximo é o dono do recorde; os que só o igualaram depois não.
+      const first = holders.reduce((a, r) => (a === null || r.at < a.at ? r : a), null);
+      return { value: max, holders: holders.map((r) => r.player), badgeHolder: first ? first.player : null };
     };
     out[d.key] = { best: pick("best"), current: pick("current") };
   });
   return out;
 }
 
-function StreakCard({ title, streak }) {
+function StreakBadge({ badge, showName = true }) {
+  return (
+    <span className="streakBadge" title={`${badge.name} — ${badge.title} (${badge.value})`}>
+      <span className="streakBadgeEmoji">{badge.emoji}</span>
+      {showName && <span className="streakBadgeName">{badge.name}</span>}
+    </span>
+  );
+}
+
+function StreakCard({ def, streak }) {
   const block = (label, entry) => (
     <div className="streakBlock">
       <div className="streakLabel">{label}</div>
@@ -759,7 +812,13 @@ function StreakCard({ title, streak }) {
   );
   return (
     <div className="awardCard">
-      <div className="awardTitle">{title}</div>
+      <div className="streakCardHead">
+        <span className="streakCardEmoji" aria-hidden="true">{def.badge.emoji}</span>
+        <div>
+          <div className="awardTitle">{def.title}</div>
+          <div className="streakCardBadgeName">{def.badge.name}</div>
+        </div>
+      </div>
       {block("Recorde de sempre", streak.best)}
       {block("Sequência atual mais longa", streak.current)}
     </div>
@@ -791,12 +850,11 @@ function FormBoxes({ form, onSelect, showLabel }) {
   );
 }
 
-function AwardCard({ title, subtitle, award, formatValue, detailOf, emptyText }) {
+function AwardCard({ title, award, formatValue, detailOf, emptyText }) {
   const shown = award.rows.slice(0, Math.max(3, award.winnerCount));
   return (
     <div className="awardCard">
       <div className="awardTitle">{title}</div>
-      <div className="awardSub">{subtitle}</div>
       {shown.length === 0 ? (
         <p className="emptyState">{emptyText}</p>
       ) : (
@@ -1260,7 +1318,8 @@ function AppRoot() {
     setTab("config");
   }
 
-  const streaks = tab === "streaks" ? computeStreaks(players, games) : null;
+  const streaks = tab === "streaks" || tab === "ranking" ? computeStreaks(players, games) : null;
+  const badgesByPlayer = tab === "ranking" && streaks ? computeBadgesByPlayer(streaks) : {};
 
   let awards = null;
   let awardsTitle = "";
@@ -1280,13 +1339,8 @@ function AppRoot() {
 
       <header className="header">
         {tab === "config" && (
-          <button
-            className="headerIconBtn headerIconLeft"
-            onClick={() => setTab(tabBeforeConfig)}
-            aria-label="Voltar"
-            title="Voltar"
-          >
-            ←
+          <button className="headerBackBtn" onClick={() => setTab(tabBeforeConfig)} aria-label="Voltar" title="Voltar">
+            ← Voltar
           </button>
         )}
         {tab !== "config" && (
@@ -1300,7 +1354,6 @@ function AppRoot() {
           </button>
         )}
         <div className="wordmark">Futebol das Segundas</div>
-        <div className="tagline">v2 — toda a segunda, um jogo. aqui fica o registo.</div>
       </header>
 
       <nav className="nav">
@@ -1434,10 +1487,6 @@ function AppRoot() {
                     </li>
                   ))}
               </ul>
-              <p className="hint">
-                Um jogador com jogos registados nunca é apagado de vez — fica marcado como inativo para não perder o
-                histórico dele no ranking e nas estatísticas.
-              </p>
             </div>
           </section>
         )}
@@ -1501,7 +1550,6 @@ function AppRoot() {
             >
               {rankingView === "reduzido" ? "Mostrar Ranking Completo" : "Mostrar Ranking Reduzido"}
             </button>
-            <p className="hint">Score de 0 a 10, calculado a partir de vitórias, empates, derrotas, golos, assistências e prémios de MVP.</p>
             <div
               className={"tableWrap" + (RANKING_MOBILE_LAYOUT === "cards" ? " tableWrapCardsMode" : "")}
               onScroll={(e) => setRankingNameCompressed(e.currentTarget.scrollLeft > 8)}
@@ -1543,6 +1591,10 @@ function AppRoot() {
                         {rankingNameCompressed ? r.player.name.trim().slice(0, 3) : r.player.name}
                         {r.player.isGK && <span className="tagGK">GR</span>}
                         {r.player.isInjured && <span className="tagInjured" title="Lesionado">✚</span>}
+                        {!rankingNameCompressed &&
+                          (badgesByPlayer[r.player.id] || []).map((b) => (
+                            <StreakBadge key={b.key} badge={b} showName={false} />
+                          ))}
                       </td>
                       <td className="scoreCell">{r.norm.toFixed(1)}</td>
                       <td className="scoreCell">{formatMarketValue(marketValue(r.norm))}</td>
@@ -1620,6 +1672,13 @@ function AppRoot() {
                       <span><b>{r.assists}</b> assist.</span>
                       <span><b>{r.mvps}</b> MVP</span>
                     </div>
+                    {(badgesByPlayer[r.player.id] || []).length > 0 && (
+                      <div className="rankingCardBadges">
+                        {badgesByPlayer[r.player.id].map((b) => (
+                          <StreakBadge key={b.key} badge={b} showName={SHOW_BADGE_NAME_ON_CARD} />
+                        ))}
+                      </div>
+                    )}
                     {r.form.length > 0 && (
                       <div className="rankingCardForm">
                         <FormBoxes form={r.form} onSelect={goToGame} showLabel />
@@ -1697,7 +1756,6 @@ function AppRoot() {
             <div className="awardsGrid">
               <AwardCard
                 title="Jogador do período"
-                subtitle="Maior subida de score"
                 award={awards.improvers}
                 formatValue={(v) => `+${v.toFixed(1)}`}
                 detailOf={(r) =>
@@ -1708,21 +1766,18 @@ function AppRoot() {
               />
               <AwardCard
                 title="Melhor marcador"
-                subtitle="Mais golos"
                 award={awards.scorers}
                 formatValue={(v) => `${v} ${v === 1 ? "golo" : "golos"}`}
                 emptyText="Sem golos registados."
               />
               <AwardCard
                 title="Melhor assistente"
-                subtitle="Mais assistências"
                 award={awards.assisters}
                 formatValue={(v) => `${v} assist.`}
                 emptyText="Sem assistências registadas."
               />
               <AwardCard
                 title="MVP do período"
-                subtitle="Mais prémios de MVP"
                 award={awards.mvps}
                 formatValue={(v) => `${v} MVP`}
                 emptyText="Sem MVPs atribuídos."
@@ -1734,12 +1789,9 @@ function AppRoot() {
         {tab === "streaks" && streaks && (
           <section className="panel">
             <h2>Streaks</h2>
-            <p className="hint">
-              Sequências de todos os tempos, contadas só nos jogos em que cada jogador foi convocado.
-            </p>
             <div className="awardsGrid">
               {STREAK_DEFS.map((d) => (
-                <StreakCard key={d.key} title={d.title} streak={streaks[d.key]} />
+                <StreakCard key={d.key} def={d} streak={streaks[d.key]} />
               ))}
             </div>
           </section>
@@ -1896,10 +1948,6 @@ function AppRoot() {
         {tab === "config" && (
           <section className="panel">
             <h2>Configurações do ranking</h2>
-            <p className="hint">
-              Ajusta o peso de cada fator na fórmula do score. Vitórias e derrotas costumam pesar mais do que golos e
-              assistências.
-            </p>
             <div className="card">
               <div className="fieldGrid">
                 {[
@@ -1927,11 +1975,6 @@ function AppRoot() {
               </div>
 
               <h3>Estabilização do ranking</h3>
-              <p className="hint">
-                O score de um jogador é puxado para a média do grupo, tanto mais quanto menos jogos tiver —
-                evita "10" artificiais com 1-2 jogos e dá vantagem a quem joga mais. Este número define a
-                rapidez com que o score passa a refletir o desempenho real (mais jogos = mais lento).
-              </p>
               <div className="field" style={{ maxWidth: "220px", marginBottom: "1rem" }}>
                 <label>Jogos até estabilizar</label>
                 <input
@@ -1951,19 +1994,11 @@ function AppRoot() {
 
             <div className="card">
               <h3 style={{ marginTop: 0 }}>Cópia de segurança</h3>
-              <p className="hint">
-                Os dados vivem dentro deste artifact. Antes de publicares uma versão nova da app, ou
-                sempre que quiseres, descarrega uma cópia — assim nunca dependes só da plataforma.
-              </p>
               <button className="btn btnGhost" onClick={exportBackup}>
                 Descarregar backup (.json)
               </button>
 
               <h3>Restaurar backup</h3>
-              <p className="hint">
-                Cola aqui o conteúdo de um ficheiro de backup para repor os dados. Isto substitui tudo o
-                que está guardado agora — usa com cuidado.
-              </p>
               <textarea
                 className="input"
                 style={{ width: "100%", minHeight: "100px", fontFamily: "monospace", fontSize: "0.75rem" }}
@@ -2178,11 +2213,6 @@ function GameCard(props) {
             {g.status === "setup" && (
               <>
                 <h3>Convocatória</h3>
-                <p className="hint">Máximo de 2 guarda-redes por jogo (um para cada equipa).</p>
-                <p className="hint">
-                  Se convocares mais de {MAX_CONVOCADOS}, só entram os {MAX_CONVOCADOS} com mais jogos
-                  (desempate por score, golos, assistências e MVPs).
-                </p>
                 <ul className="convocaList">
                   {activePlayers.map((p) => (
                     <li key={p.id}>
@@ -2215,12 +2245,6 @@ function GameCard(props) {
             {(g.status === "equipas" || g.status === "jogo" || g.status === "votacao" || g.status === "finalizado") && (
               <>
                 <h3>Equipas</h3>
-                {g.status === "equipas" && (
-                  <p className="hint">
-                    Achas as equipas desequilibradas? Toca num jogador e depois noutro da equipa
-                    contrária para trocarem de lado (funciona também por arrastar, no computador).
-                  </p>
-                )}
                 <div className="teamsRow">
                   <TeamColumn
                     label="Pretos"
@@ -2366,10 +2390,6 @@ function GameCard(props) {
                       </>
                     ) : (
                       <>
-                        <p className="hint">
-                          Passem o telemóvel: cada convocado toca em "Votar" na própria linha, escolhe um colega
-                          (não se pode votar em si próprio) e confirma.
-                        </p>
                         <ul className="voteList">
                           {g.convocados.map((pid) => {
                             const voted = g.mvpVotes.some((v) => v.voterId === pid);
@@ -2434,15 +2454,11 @@ function GameCard(props) {
                           })}
                         </ul>
                         <p className="hint">
-                          {g.mvpVotes.length} de {g.convocados.length + spectators.length} já votaram. Só se vê o
-                          resultado final — nunca em quem cada pessoa votou.
+                          {g.mvpVotes.length} de {g.convocados.length + spectators.length} já votaram.
                         </p>
 
                         <div className="spectatorsSection">
                           <h4 className="spectatorsTitle">Espectadores</h4>
-                          <p className="hint">
-                            Jogadores registados que não jogaram este jogo, mas podem votar no MVP.
-                          </p>
                           {spectators.length > 0 && (
                             <ul className="voteList">
                               {spectators.map((pid) => {
@@ -2559,7 +2575,6 @@ function GameCard(props) {
                       <div className="footerActionRow">
                         <div className="footerActionInfo">
                           <strong>Terminar votação agora</strong>
-                          <p className="hint">Fecha a votação já, sem esperar pelo prazo de 24h.</p>
                         </div>
                         <button className="btn btnGhost" onClick={onFinalize}>
                           Terminar votação
@@ -2569,7 +2584,6 @@ function GameCard(props) {
                     <div className="footerActionRow">
                       <div className="footerActionInfo">
                         <strong>Reabrir jogo</strong>
-                        <p className="hint">Volta atrás para corrigir o resultado ou as estatísticas.</p>
                       </div>
                       <button className="btn btnGhost" onClick={onReopen}>
                         Reabrir para corrigir resultado
@@ -2717,8 +2731,26 @@ html, body {
   cursor: pointer;
 }
 .headerIconBtn:hover { color: #E8A33D; }
-.headerIconLeft { left: 0.75rem; }
 .headerIconRight { right: 0.75rem; }
+
+.headerBackBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: -0.75rem 0 0.75rem 0;
+  padding: 0.55rem 1.1rem;
+  background: #E8A33D;
+  color: #14211D;
+  border: none;
+  border-radius: 999px;
+  font-family: 'Inter', sans-serif;
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+  position: relative;
+  z-index: 5;
+}
+.headerBackBtn:hover { background: #F2B85A; }
 
 .wordmark {
   font-family: 'Bebas Neue', sans-serif;
@@ -2726,12 +2758,6 @@ html, body {
   letter-spacing: 0.02em;
   color: #E8A33D;
   line-height: 1.05;
-}
-
-.tagline {
-  color: #93A399;
-  margin-top: 0.35rem;
-  font-size: 0.95rem;
 }
 
 .nav {
@@ -3116,6 +3142,27 @@ html, body {
 .awardDetail { color: #93A399; font-size: 0.7rem; font-weight: 400; }
 .awardValue { font-family: 'Bebas Neue', sans-serif; font-size: 1.15rem; color: #E8A33D; white-space: nowrap; }
 
+.streakCardHead { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.4rem; }
+.streakCardEmoji { font-size: 2.2rem; line-height: 1; }
+.streakCardBadgeName { color: #F2EFE4; font-size: 0.85rem; font-weight: 700; }
+.streakBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-left: 0.35rem;
+  padding: 0.1rem 0.45rem;
+  background: #1F2F29;
+  border: 1px solid #E8A33D;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #F2EFE4;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.streakBadgeEmoji { font-size: 1rem; line-height: 1; }
+.rankingCardBadges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.45rem; }
+.rankingCardBadges .streakBadge { margin-left: 0; }
 .streakBlock { padding: 0.5rem 0; border-top: 1px dashed #2A3831; }
 .streakLabel { color: #93A399; font-size: 0.72rem; margin-bottom: 0.3rem; }
 .streakRow { display: flex; align-items: center; gap: 0.75rem; }

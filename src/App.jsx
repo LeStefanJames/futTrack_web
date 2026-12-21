@@ -707,20 +707,57 @@ const STREAK_DEFS = [
     badge: { emoji: "🤕", name: "Saco do Porrada" },
     test: (c) => c.kind === "loss",
   },
+  {
+    key: "nothing",
+    title: "Maior sequência de nada",
+    badge: { emoji: "🔫", name: "Prémio James Bond" },
+    detail: (n) => `0 Golos 0 Assist ${n} ${n === 1 ? "jogo" : "jogos"}`,
+    test: (c) => c.goals === 0 && c.assists === 0,
+  },
 ];
 
 // Um emblema só é atribuído a recordes de pelo menos este tamanho.
 const MIN_BADGE_STREAK = 2;
 
-// Emblemas que cada jogador tem: só quem bateu o recorde de sempre primeiro (empatar não chega).
-function computeBadgesByPlayer(streaks) {
+// Emblemas que cada jogador tem: sequências (só quem bateu o recorde primeiro) e All Times.
+// Nos All Times há dois níveis por categoria: dourado (total) e normal (média). Quem tem os dois fica só com o dourado.
+function computeBadgesByPlayer(streaks, allTime) {
   const byPlayer = {};
+  const add = (p, badge) => (byPlayer[p.id] = byPlayer[p.id] || []).push(badge);
   STREAK_DEFS.forEach((d) => {
     const best = streaks[d.key].best;
     if (best.value < MIN_BADGE_STREAK || !best.badgeHolder) return;
-    const p = best.badgeHolder;
-    (byPlayer[p.id] = byPlayer[p.id] || []).push({ ...d.badge, key: d.key, value: best.value, title: d.title });
+    add(best.badgeHolder, { ...d.badge, key: d.key, value: best.value, title: d.title });
   });
+  if (allTime) {
+    const goldHolders = {};
+    ALLTIME_DEFS.forEach((d) => {
+      allTime[d.key].total.badgeWinners.forEach((r) => {
+        goldHolders[`${d.key}:${r.player.id}`] = true;
+        add(r.player, {
+          ...d.badge,
+          key: `${d.key}-total`,
+          tier: "gold",
+          value: d.formatTotal(r.value),
+          title: `${d.title} (total)`,
+        });
+      });
+    });
+    ALLTIME_DEFS.forEach((d) => {
+      // Nas presenças a média é só o total em percentagem, por isso não há emblema normal.
+      if (d.ratio !== "games") return;
+      allTime[d.key].average.badgeWinners.forEach((r) => {
+        if (goldHolders[`${d.key}:${r.player.id}`]) return;
+        add(r.player, {
+          ...d.badge,
+          key: `${d.key}-average`,
+          tier: "average",
+          value: d.formatAverage(r.value),
+          title: `${d.title} (média por jogo)`,
+        });
+      });
+    });
+  }
   return byPlayer;
 }
 
@@ -780,9 +817,165 @@ function computeStreaks(players, games) {
   return out;
 }
 
+// Médias por jogo só contam para quem tem pelo menos este número de jogos.
+const MIN_ALLTIME_GAMES = 5;
+const HATTRICK_GOALS = 3;
+
+// Mínimo (total de golos, assistências, etc.) para o emblema ser atribuído.
+const ALLTIME_MIN_BADGE = {
+  goals: 5,
+  assists: 5,
+  contributions: 5,
+  hattricks: 2,
+  assistHattricks: 2,
+  appearances: 5,
+};
+
+const perGameFmt = (v) => `${v.toFixed(2)}/jogo`;
+const percentFmt = (v) => `${Math.round(v * 100)}%`;
+
+const ALLTIME_DEFS = [
+  {
+    key: "goals",
+    title: "Mais golos",
+    badge: { emoji: "⚽", name: "Prémio Bibota" },
+    ratio: "games",
+    count: (s) => s.goals,
+    formatTotal: (v) => `${v} ${v === 1 ? "golo" : "golos"}`,
+    formatAverage: perGameFmt,
+  },
+  {
+    key: "assists",
+    title: "Mais assistências",
+    badge: { emoji: "👟", name: "Prémio Silvestre Varela" },
+    ratio: "games",
+    count: (s) => s.assists,
+    formatTotal: (v) => `${v} assist.`,
+    formatAverage: perGameFmt,
+  },
+  {
+    key: "contributions",
+    title: "Mais participações em golos",
+    badge: { emoji: "🧠", name: "Prémio Fruno Bernandes" },
+    ratio: "games",
+    count: (s) => s.goals + s.assists,
+    formatTotal: (v) => `${v} part.`,
+    formatAverage: perGameFmt,
+  },
+  {
+    key: "hattricks",
+    title: "Mais hat-tricks",
+    badge: { emoji: "🤖", name: "Prémio Bruto Haaland" },
+    ratio: "games",
+    count: (s) => s.hattricks,
+    formatTotal: (v) => `${v} hat-trick${v === 1 ? "" : "s"}`,
+    formatAverage: perGameFmt,
+  },
+  {
+    key: "assistHattricks",
+    title: "Mais hat-tricks de assistências",
+    badge: { emoji: "🪄", name: "Prémio Alexandre Telles" },
+    ratio: "games",
+    count: (s) => s.assistHattricks,
+    formatTotal: (v) => `${v} hat-trick${v === 1 ? "" : "s"}`,
+    formatAverage: perGameFmt,
+  },
+  {
+    key: "appearances",
+    title: "Mais presenças",
+    badge: { emoji: "📅", name: "Prémio João Pinto" },
+    ratio: "group",
+    count: (s) => s.games,
+    formatTotal: (v) => `${v} ${v === 1 ? "jogo" : "jogos"}`,
+    formatAverage: percentFmt,
+  },
+];
+
+// Recordes de sempre: total e média (por jogo, ou % dos jogos do grupo nas presenças). Só jogos finalizados.
+// Desempate para o emblema: total -> menos jogos ganha; média -> mais jogos ganha; depois quem lá chegou primeiro.
+function computeAllTime(players, games) {
+  const finished = games
+    .filter((g) => g.status === "finalizado")
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const stats = {};
+  players.forEach((p) => {
+    stats[p.id] = { games: 0, goals: 0, assists: 0, hattricks: 0, assistHattricks: 0, reachedAt: {} };
+  });
+  finished.forEach((g, gameIdx) => {
+    g.convocados.forEach((pid) => {
+      const st = stats[pid];
+      if (!st) return;
+      const s = g.stats[pid] || {};
+      const goals = Number(s.goals) || 0;
+      const assists = Number(s.assists) || 0;
+      const before = {};
+      ALLTIME_DEFS.forEach((d) => (before[d.key] = d.count(st)));
+      st.games += 1;
+      st.goals += goals;
+      st.assists += assists;
+      if (goals >= HATTRICK_GOALS) st.hattricks += 1;
+      if (assists >= HATTRICK_GOALS) st.assistHattricks += 1;
+      ALLTIME_DEFS.forEach((d) => {
+        if (d.count(st) > before[d.key]) st.reachedAt[d.key] = gameIdx;
+      });
+    });
+  });
+
+  // gamesDir: 1 = menos jogos é melhor (totais), -1 = mais jogos é melhor (médias).
+  const rank = (rows, gamesDir, minCount) => {
+    const sorted = rows
+      .filter((r) => r.value > 0)
+      .sort(
+        (a, b) =>
+          b.value - a.value ||
+          gamesDir * (a.games - b.games) ||
+          a.reachedAt - b.reachedAt ||
+          a.player.name.localeCompare(b.player.name)
+      );
+    const winnerCount = sorted.filter((r) => Math.abs(r.value - sorted[0].value) < 1e-9).length;
+    const top = sorted[0];
+    const badgeWinners =
+      top && top.count >= minCount
+        ? sorted.filter(
+            (r) => Math.abs(r.value - top.value) < 1e-9 && r.games === top.games && r.reachedAt === top.reachedAt
+          )
+        : [];
+    return { key: "value", rows: sorted, winnerCount, badgeWinners };
+  };
+
+  const out = {};
+  ALLTIME_DEFS.forEach((d) => {
+    const minCount = ALLTIME_MIN_BADGE[d.key];
+    const base = players.map((p) => ({
+      player: p,
+      games: stats[p.id].games,
+      count: d.count(stats[p.id]),
+      reachedAt: stats[p.id].reachedAt[d.key] ?? Infinity,
+    }));
+    const total = rank(base.map((r) => ({ ...r, value: r.count })), 1, minCount);
+    const average =
+      d.ratio === "group"
+        ? rank(
+            base.map((r) => ({ ...r, games: finished.length, value: finished.length ? r.count / finished.length : 0 })),
+            1,
+            minCount
+          )
+        : rank(
+            base.filter((r) => r.games >= MIN_ALLTIME_GAMES).map((r) => ({ ...r, value: r.count / r.games })),
+            -1,
+            minCount
+          );
+    out[d.key] = { total, average };
+  });
+  return out;
+}
+
 function StreakBadge({ badge, showName = true }) {
   return (
-    <span className="streakBadge" title={`${badge.name} — ${badge.title} (${badge.value})`}>
+    <span
+      className={"streakBadge" + (badge.tier ? " streakBadge-" + badge.tier : "")}
+      title={`${badge.name} — ${badge.title} (${badge.value})`}
+    >
       <span className="streakBadgeEmoji">{badge.emoji}</span>
       {showName && <span className="streakBadgeName">{badge.name}</span>}
     </span>
@@ -816,7 +1009,10 @@ function StreakCard({ def, streak }) {
         <span className="streakCardEmoji" aria-hidden="true">{def.badge.emoji}</span>
         <div>
           <div className="awardTitle">{def.title}</div>
-          <div className="streakCardBadgeName">{def.badge.name}</div>
+          <div className="streakCardBadgeName">
+            {def.badge.name}
+            {def.detail && streak.best.value > 0 && ` (${def.detail(streak.best.value)})`}
+          </div>
         </div>
       </div>
       {block("All time", streak.best)}
@@ -850,31 +1046,65 @@ function FormBoxes({ form, onSelect, showLabel }) {
   );
 }
 
-function AwardCard({ title, award, formatValue, detailOf, emptyText }) {
+function AwardRows({ award, formatValue, detailOf, emptyText }) {
   const shown = award.rows.slice(0, Math.max(3, award.winnerCount));
+  if (shown.length === 0) return <p className="emptyState">{emptyText}</p>;
+  return (
+    <ul className="awardList">
+      {shown.map((r, i) => {
+        const winner = i < award.winnerCount;
+        return (
+          <li key={r.player.id} className={"awardRow" + (winner ? " awardRowWinner" : "")}>
+            <span className="awardPos">{winner ? "★" : i + 1}</span>
+            <PlayerAvatar photo={r.player.photo} size={winner ? 44 : 28} alt={r.player.name} />
+            <span className="awardName">
+              {r.player.name}
+              {detailOf && <span className="awardDetail">{detailOf(r)}</span>}
+            </span>
+            <span className="awardValue">{formatValue(r[award.key])}</span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function AwardCard({ title, award, formatValue, detailOf, emptyText }) {
   return (
     <div className="awardCard">
       <div className="awardTitle">{title}</div>
-      {shown.length === 0 ? (
-        <p className="emptyState">{emptyText}</p>
-      ) : (
-        <ul className="awardList">
-          {shown.map((r, i) => {
-            const winner = i < award.winnerCount;
-            return (
-              <li key={r.player.id} className={"awardRow" + (winner ? " awardRowWinner" : "")}>
-                <span className="awardPos">{winner ? "★" : i + 1}</span>
-                <PlayerAvatar photo={r.player.photo} size={winner ? 44 : 28} alt={r.player.name} />
-                <span className="awardName">
-                  {r.player.name}
-                  {detailOf && <span className="awardDetail">{detailOf(r)}</span>}
-                </span>
-                <span className="awardValue">{formatValue(r[award.key])}</span>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <AwardRows award={award} formatValue={formatValue} detailOf={detailOf} emptyText={emptyText} />
+    </div>
+  );
+}
+
+function AllTimeCard({ def, data }) {
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  return (
+    <div className="awardCard">
+      <div className="streakCardHead">
+        <span className="streakCardEmoji" aria-hidden="true">{def.badge.emoji}</span>
+        <div>
+          <div className="awardTitle">{def.title}</div>
+          <div className="streakCardBadgeName">{def.badge.name}</div>
+        </div>
+      </div>
+      <div className="streakLabel">Total</div>
+      <AwardRows
+        award={data.total}
+        formatValue={def.formatTotal}
+        detailOf={(r) => plural(r.games, "jogo", "jogos")}
+        emptyText="—"
+      />
+      <div className="streakLabel allTimeLabel">
+        {def.ratio === "games" ? `Média por jogo (mín. ${MIN_ALLTIME_GAMES} jogos)` : "% dos jogos do grupo"}
+      </div>
+      <AwardRows
+        award={data.average}
+        formatValue={def.formatAverage}
+        detailOf={(r) => `${r.count} em ${plural(r.games, "jogo", "jogos")}`}
+        emptyText="—"
+      />
     </div>
   );
 }
@@ -1313,13 +1543,16 @@ function AppRoot() {
     }, 80);
   }
 
-  function openConfig() {
-    if (tab !== "config") setTabBeforeConfig(tab);
-    setTab("config");
+  const isSubpage = tab === "config" || tab === "jogadores";
+
+  function openSubpage(id) {
+    if (!isSubpage) setTabBeforeConfig(tab);
+    setTab(id);
   }
 
+  const allTime = tab === "alltimes" || tab === "ranking" ? computeAllTime(players, games) : null;
   const streaks = tab === "streaks" || tab === "ranking" ? computeStreaks(players, games) : null;
-  const badgesByPlayer = tab === "ranking" && streaks ? computeBadgesByPlayer(streaks) : {};
+  const badgesByPlayer = tab === "ranking" && streaks ? computeBadgesByPlayer(streaks, allTime) : {};
 
   let awards = null;
   let awardsTitle = "";
@@ -1338,20 +1571,33 @@ function AppRoot() {
       <style>{styles}</style>
 
       <header className="header">
-        {tab === "config" && (
+        {isSubpage && (
           <button className="headerBackBtn" onClick={() => setTab(tabBeforeConfig)} aria-label="Voltar" title="Voltar">
             ← Voltar
           </button>
         )}
-        {tab !== "config" && (
-          <button
-            className="headerIconBtn headerIconRight"
-            onClick={openConfig}
-            aria-label="Configurações"
-            title="Configurações"
-          >
-            ⚙
-          </button>
+        {!isSubpage && (
+          <>
+            <button
+              className="headerIconBtn headerIconPlayers"
+              onClick={() => openSubpage("jogadores")}
+              aria-label="Jogadores"
+              title="Jogadores"
+            >
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <circle cx="12" cy="8" r="4.2" />
+                <path d="M3.5 21c0-4.7 3.8-7.5 8.5-7.5s8.5 2.8 8.5 7.5z" />
+              </svg>
+            </button>
+            <button
+              className="headerIconBtn headerIconRight"
+              onClick={() => openSubpage("config")}
+              aria-label="Configurações"
+              title="Configurações"
+            >
+              ⚙
+            </button>
+          </>
         )}
         <div className="wordmark">Futebol das Segundas</div>
       </header>
@@ -1363,7 +1609,7 @@ function AppRoot() {
           ["jogos", "Jogos"],
           ["estatisticas", "Estatísticas"],
           ["streaks", "Streaks"],
-          ["jogadores", "Jogadores"],
+          ["alltimes", "All Times"],
         ].map(([id, label]) => (
           <button
             key={id}
@@ -1792,6 +2038,17 @@ function AppRoot() {
             <div className="awardsGrid">
               {STREAK_DEFS.map((d) => (
                 <StreakCard key={d.key} def={d} streak={streaks[d.key]} />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {tab === "alltimes" && allTime && (
+          <section className="panel">
+            <h2>All Times</h2>
+            <div className="awardsGrid">
+              {ALLTIME_DEFS.map((d) => (
+                <AllTimeCard key={d.key} def={d} data={allTime[d.key]} />
               ))}
             </div>
           </section>
@@ -2732,6 +2989,7 @@ html, body {
 }
 .headerIconBtn:hover { color: #E8A33D; }
 .headerIconRight { right: 0.75rem; }
+.headerIconPlayers { right: 3.25rem; font-size: 1.4rem; }
 
 .headerBackBtn {
   display: inline-flex;
@@ -3145,6 +3403,7 @@ html, body {
 .streakCardHead { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.4rem; }
 .streakCardEmoji { font-size: 2.2rem; line-height: 1; }
 .streakCardBadgeName { color: #F2EFE4; font-size: 0.85rem; font-weight: 700; }
+.allTimeLabel { margin-top: 0.8rem; }
 .streakBadge {
   display: inline-flex;
   align-items: center;
@@ -3161,6 +3420,11 @@ html, body {
   white-space: nowrap;
 }
 .streakBadgeEmoji { font-size: 1rem; line-height: 1; }
+.streakBadge-average { border-color: #93A399; }
+.streakBadge-gold {
+  border: 2px solid #FFD54A;
+  box-shadow: 0 0 6px rgba(255, 213, 74, 0.55);
+}
 .rankingCardBadges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.45rem; }
 .rankingCardBadges .streakBadge { margin-left: 0; }
 .streakBlock { padding: 0.5rem 0; border-top: 1px dashed #2A3831; }
@@ -3552,3 +3816,4 @@ html, body {
   .wordmark { font-size: 1.8rem; }
 }
 `;
+

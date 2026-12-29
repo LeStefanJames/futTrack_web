@@ -22,6 +22,8 @@ for each row execute function set_updated_at();
 
 -- Fully open access (no login): anyone with the anon key can read/write.
 -- This matches the previous Claude Artifact behaviour (shared storage, no auth).
+-- NOTE: after running this file, also run admin_roles.sql, which turns direct writes OFF
+-- and replaces them with PIN-protected admin functions.
 alter table app_state enable row level security;
 
 drop policy if exists "app_state_select_anon" on app_state;

@@ -3,6 +3,49 @@ import { supabase } from "./supabaseClient.js";
 
 const STATE_ROW_ID = 1;
 
+// Sessão de admin: o PIN fica guardado só neste dispositivo e é reenviado em cada gravação,
+// onde a base de dados o verifica (ver supabase/admin_roles.sql).
+const ADMIN_STORAGE_KEY = "ft_admin_session";
+
+function readStoredAdmin() {
+  try {
+    const v = JSON.parse(window.localStorage.getItem(ADMIN_STORAGE_KEY) || "null");
+    return v && v.playerId && v.pin ? v : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeStoredAdmin(value) {
+  try {
+    if (value) window.localStorage.setItem(ADMIN_STORAGE_KEY, JSON.stringify(value));
+    else window.localStorage.removeItem(ADMIN_STORAGE_KEY);
+  } catch (e) {
+    // sem localStorage (ex: modo privado): a sessão dura só até recarregar a página
+  }
+}
+
+const AUTH_ERROR_TEXT = {
+  invalid: "PIN incorreto.",
+  locked: "Demasiadas tentativas. Tenta novamente daqui a 5 minutos.",
+  forbidden: "Só o admin principal pode fazer isto.",
+  bad_pin: "O PIN tem de ter exatamente 4 dígitos.",
+  unknown_player: "Jogador não encontrado.",
+  cannot_remove_master: "O admin principal não pode ser removido.",
+  bad_data: "Dados inválidos.",
+};
+const authErrorText = (reason) => AUTH_ERROR_TEXT[reason] || "Não foi possível concluir a ação. Tenta novamente.";
+
+const VOTE_ERROR_TEXT = {
+  closed: "A votação deste jogo já fechou.",
+  already_voted: "Este jogador já votou.",
+  not_allowed: "Este jogador não pode votar neste jogo.",
+  bad_vote: "Voto inválido.",
+  not_found: "Jogo não encontrado.",
+};
+
+const ROLE_LABEL = { master: "Admin principal", admin: "Admin" };
+
 // Sem isto, qualquer erro de render (nesta app ou no runtime à volta dela)
 // desmonta a árvore toda e deixa o ecrã em branco, sem hipótese de recuperar
 // sem dar refresh manual. Isto mostra um aviso com botão de recarregar em vez
@@ -1109,6 +1152,247 @@ function AllTimeCard({ def, data }) {
   );
 }
 
+function AdminLoginModal({ players, onLogin, onClose }) {
+  const [playerId, setPlayerId] = useState("");
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit() {
+    if (!playerId || pin.length !== 4 || busy) return;
+    setBusy(true);
+    setError("");
+    const res = await onLogin(playerId, pin);
+    setBusy(false);
+    if (!res.ok) {
+      setError(authErrorText(res.reason));
+      setPin("");
+    }
+  }
+
+  const sorted = [...players].sort((a, b) => a.name.localeCompare(b.name));
+  return (
+    <div className="modalOverlay" onClick={onClose}>
+      <div className="modalBox" onClick={(e) => e.stopPropagation()}>
+        <div className="modalHeaderRow">
+          <h3>Entrar como admin</h3>
+          <button className="modalCloseBtn" aria-label="Fechar" onClick={onClose}>
+            ×
+          </button>
+        </div>
+        <div className="field">
+          <label>Quem és tu?</label>
+          <select className="input" value={playerId} onChange={(e) => setPlayerId(e.target.value)}>
+            <option value="">Escolhe o teu nome…</option>
+            {sorted.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label>PIN (4 dígitos)</label>
+          <input
+            className="input"
+            type="password"
+            inputMode="numeric"
+            autoComplete="off"
+            maxLength={4}
+            value={pin}
+            onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
+            onKeyDown={(e) => e.key === "Enter" && submit()}
+          />
+        </div>
+        {error && <p className="warningText">{error}</p>}
+        <div className="modalActionsRow">
+          <button className="btn btnGhost" onClick={onClose}>
+            Cancelar
+          </button>
+          <button className="btn btnPrimary" disabled={!playerId || pin.length !== 4 || busy} onClick={submit}>
+            Entrar
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Só o admin principal vê isto: adicionar admins, mudar PINs e remover admins.
+function AdminManager({ auth, players }) {
+  const [admins, setAdmins] = useState(null);
+  const [message, setMessage] = useState("");
+  const [target, setTarget] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [editingId, setEditingId] = useState(null);
+  const [editPin, setEditPin] = useState("");
+  const [confirmRemoveId, setConfirmRemoveId] = useState(null);
+
+  const creds = { p_player_id: auth.playerId, p_pin: auth.pin };
+  const nameOf = (id) => (players.find((p) => p.id === id) || {}).name || "(removido)";
+  const cleanPin = (v) => v.replace(/\D/g, "").slice(0, 4);
+
+  async function refresh() {
+    const { data: res, error } = await supabase.rpc("admin_list", creds);
+    if (error || !res || !res.ok) {
+      setMessage(authErrorText(res && res.reason));
+      return;
+    }
+    setAdmins(res.admins);
+  }
+
+  useEffect(() => {
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function setPinFor(playerId, pin) {
+    const { data: res, error } = await supabase.rpc("admin_set", { ...creds, p_target: playerId, p_new_pin: pin });
+    if (error || !res || !res.ok) {
+      setMessage(authErrorText(res && res.reason));
+      return false;
+    }
+    setMessage("");
+    await refresh();
+    return true;
+  }
+
+  async function addAdmin() {
+    if (await setPinFor(target, newPin)) {
+      setTarget("");
+      setNewPin("");
+    }
+  }
+
+  async function changePin(playerId) {
+    if (await setPinFor(playerId, editPin)) {
+      setEditingId(null);
+      setEditPin("");
+    }
+  }
+
+  async function removeAdmin(playerId) {
+    const { data: res, error } = await supabase.rpc("admin_remove", { ...creds, p_target: playerId });
+    setConfirmRemoveId(null);
+    if (error || !res || !res.ok) {
+      setMessage(authErrorText(res && res.reason));
+      return;
+    }
+    setMessage("");
+    await refresh();
+  }
+
+  const adminIds = new Set((admins || []).map((a) => a.player_id));
+  const candidates = players
+    .filter((p) => p.active !== false && !adminIds.has(p.id))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  return (
+    <div className="card">
+      <h3 style={{ marginTop: 0 }}>Gerir admins</h3>
+      <p className="hint">
+        Os admins têm os mesmos poderes que tu, exceto gerir admins. Cada um entra com o seu nome e um PIN de 4 dígitos
+        (combina o PIN com cada pessoa em privado). Não consegues ver PINs existentes, só defini-los de novo.
+      </p>
+      {message && <p className="warningText">{message}</p>}
+      {admins === null ? (
+        <p className="emptyState">A carregar…</p>
+      ) : (
+        <ul className="playerList">
+          {admins.map((a) => (
+            <li key={a.player_id} className="playerRow">
+              <div className="playerInfo">
+                <span className="playerName">
+                  <span className="playerNameText">{nameOf(a.player_id)}</span>
+                  <span className="tagRole">{ROLE_LABEL[a.role]}</span>
+                </span>
+              </div>
+              <span className="playerActions">
+                {editingId === a.player_id ? (
+                  <>
+                    <input
+                      className="input pinInput"
+                      type="password"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      placeholder="Novo PIN"
+                      value={editPin}
+                      onChange={(e) => setEditPin(cleanPin(e.target.value))}
+                    />
+                    <button className="btn btnPrimary" disabled={editPin.length !== 4} onClick={() => changePin(a.player_id)}>
+                      Guardar
+                    </button>
+                    <button
+                      className="btn btnGhost"
+                      onClick={() => {
+                        setEditingId(null);
+                        setEditPin("");
+                      }}
+                    >
+                      Cancelar
+                    </button>
+                  </>
+                ) : confirmRemoveId === a.player_id ? (
+                  <>
+                    <button className="btn btnDanger" onClick={() => removeAdmin(a.player_id)}>
+                      Confirmar
+                    </button>
+                    <button className="btn btnGhost" onClick={() => setConfirmRemoveId(null)}>
+                      Cancelar
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      className="btn btnGhost"
+                      onClick={() => {
+                        setEditingId(a.player_id);
+                        setEditPin("");
+                        setConfirmRemoveId(null);
+                      }}
+                    >
+                      Mudar PIN
+                    </button>
+                    {a.role !== "master" && (
+                      <button className="btn btnGhost" onClick={() => setConfirmRemoveId(a.player_id)}>
+                        Remover
+                      </button>
+                    )}
+                  </>
+                )}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <h3>Adicionar admin</h3>
+      <div className="fieldRow">
+        <select className="input" value={target} onChange={(e) => setTarget(e.target.value)}>
+          <option value="">Escolhe o jogador…</option>
+          {candidates.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <input
+          className="input pinInput"
+          type="password"
+          inputMode="numeric"
+          autoComplete="off"
+          placeholder="PIN (4 dígitos)"
+          value={newPin}
+          onChange={(e) => setNewPin(cleanPin(e.target.value))}
+        />
+        <button className="btn btnPrimary" disabled={!target || newPin.length !== 4} onClick={addAdmin}>
+          Adicionar
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   return (
     <ErrorBoundary>
@@ -1123,6 +1407,9 @@ function AppRoot() {
   const [saveError, setSaveError] = useState("");
   const [tab, setTab] = useState("ranking");
   const [tabBeforeConfig, setTabBeforeConfig] = useState("ranking");
+  const [auth, setAuth] = useState(null); // { playerId, pin, role } quando há sessão de admin
+  const [showLogin, setShowLogin] = useState(false);
+  const [showSession, setShowSession] = useState(false);
 
   const [newPlayerName, setNewPlayerName] = useState("");
   const [newPlayerGK, setNewPlayerGK] = useState(false);
@@ -1190,6 +1477,18 @@ function AppRoot() {
     };
   }, []);
 
+  useEffect(() => {
+    const stored = readStoredAdmin();
+    if (!stored) return;
+    supabase
+      .rpc("admin_login", { p_player_id: stored.playerId, p_pin: stored.pin })
+      .then(({ data: res, error }) => {
+        if (error) return; // sem ligação: fica sem sessão até recarregar
+        if (res && res.ok) setAuth({ ...stored, role: res.role });
+        else writeStoredAdmin(null);
+      });
+  }, []);
+
   async function load() {
     try {
       const { data: row, error } = await supabase
@@ -1208,20 +1507,43 @@ function AppRoot() {
       setWeightsDraft(next.config.weights);
       setConfDraft(next.config.confidenceGames || 5);
     } catch (e) {
-      setData({ players: [], games: [], config: DEFAULT_CONFIG });
+      // Se já havia dados no ecrã, mantém-nos: uma falha de rede não pode esvaziar a app.
+      setData((prev) => prev || { players: [], games: [], config: DEFAULT_CONFIG });
     } finally {
       setLoaded(true);
     }
   }
 
+  function dropAdminSession(message) {
+    writeStoredAdmin(null);
+    setAuth(null);
+    setTab((t) => (t === "config" ? "ranking" : t));
+    setSaveError(message);
+  }
+
+  // Só admins gravam: a base de dados confirma o PIN em cada gravação.
   async function persist(next) {
+    if (!auth) {
+      setSaveError("Precisas de entrar como admin (✏️) para guardar alterações.");
+      return;
+    }
     setData(next);
     try {
-      const { error } = await supabase
-        .from("app_state")
-        .update({ data: next })
-        .eq("id", STATE_ROW_ID);
+      const { data: res, error } = await supabase.rpc("admin_save", {
+        p_player_id: auth.playerId,
+        p_pin: auth.pin,
+        p_data: next,
+      });
       if (error) throw error;
+      if (!res || !res.ok) {
+        if (res && (res.reason === "invalid" || res.reason === "locked" || res.reason === "forbidden")) {
+          dropAdminSession("A sessão de admin expirou ou o PIN mudou. " + authErrorText(res.reason));
+        } else {
+          setSaveError(authErrorText(res && res.reason));
+        }
+        load();
+        return;
+      }
       setSaveError("");
     } catch (e) {
       setSaveError("Não foi possível guardar. Verifica a ligação e tenta novamente.");
@@ -1233,17 +1555,18 @@ function AppRoot() {
   // (ex: ao abrir a app, ou depois de qualquer ação) — usa a hora real do
   // relógio do dispositivo em cada verificação, sem precisar de nenhum
   // temporizador contínuo em segundo plano (isso estava a causar
-  // instabilidade no browser).
+  // instabilidade no browser). Quem fecha é a base de dados (qualquer pessoa
+  // pode pedir, mas só fecha o que já passou do prazo).
   useEffect(() => {
     if (!data) return;
     const nowTs = Date.now();
-    const due = data.games.filter(
+    const hasDue = data.games.some(
       (g) => g.status === "votacao" && g.votingDeadline && new Date(g.votingDeadline).getTime() <= nowTs
     );
-    if (due.length === 0) return;
-    const dueIds = new Set(due.map((g) => g.id));
-    const nextGames = data.games.map((g) => (dueIds.has(g.id) ? { ...g, status: "finalizado" } : g));
-    persist({ ...data, games: nextGames });
+    if (!hasDue) return;
+    supabase.rpc("close_expired_votings").then(({ data: changed, error }) => {
+      if (!error && changed === true) load();
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
 
@@ -1397,21 +1720,30 @@ function AppRoot() {
     updateGame(gameId, (g) => ({ ...g, status: "votacao", votingDeadline: deadline }));
   }
 
-  function submitVote(gameId, voterId, votedForId) {
+  async function submitVote(gameId, voterId, votedForId) {
     if (!voterId || !votedForId) return;
-    updateGame(gameId, (g) => ({
-      ...g,
-      mvpVotes: [...g.mvpVotes.filter((v) => v.voterId !== voterId), { voterId, votedForId }],
-    }));
     setVoteChoice(null);
+    const { data: res, error } = await supabase.rpc("cast_vote", {
+      p_game_id: gameId,
+      p_voter_id: voterId,
+      p_voted_for_id: votedForId,
+    });
+    if (error || !res || !res.ok) {
+      setSaveError(VOTE_ERROR_TEXT[res && res.reason] || "Não foi possível registar o voto. Tenta novamente.");
+    } else {
+      setSaveError("");
+    }
+    load();
   }
 
-  function addSpectator(gameId, playerId) {
-    updateGame(gameId, (g) => {
-      const spectators = g.spectators || [];
-      if (g.convocados.includes(playerId) || spectators.includes(playerId)) return g;
-      return { ...g, spectators: [...spectators, playerId] };
-    });
+  async function addSpectator(gameId, playerId) {
+    const { data: res, error } = await supabase.rpc("add_spectator", { p_game_id: gameId, p_player_id: playerId });
+    if (error || !res || !res.ok) {
+      setSaveError(VOTE_ERROR_TEXT[res && res.reason] || "Não foi possível adicionar o espectador.");
+    } else {
+      setSaveError("");
+    }
+    load();
   }
 
   function removeSpectator(gameId, playerId) {
@@ -1543,11 +1875,29 @@ function AppRoot() {
     }, 80);
   }
 
+  const isAdmin = !!auth;
+  const isMaster = !!auth && auth.role === "master";
   const isSubpage = tab === "config" || tab === "jogadores";
 
   function openSubpage(id) {
     if (!isSubpage) setTabBeforeConfig(tab);
     setTab(id);
+  }
+
+  async function adminLogin(playerId, pin) {
+    const { data: res, error } = await supabase.rpc("admin_login", { p_player_id: playerId, p_pin: pin });
+    if (error) return { ok: false, reason: "error" };
+    if (!res || !res.ok) return res || { ok: false, reason: "error" };
+    writeStoredAdmin({ playerId, pin });
+    setAuth({ playerId, pin, role: res.role });
+    setSaveError("");
+    setShowLogin(false);
+    return { ok: true };
+  }
+
+  function adminLogout() {
+    dropAdminSession("");
+    setShowSession(false);
   }
 
   const allTime = tab === "alltimes" || tab === "ranking" ? computeAllTime(players, games) : null;
@@ -1577,9 +1927,19 @@ function AppRoot() {
           </button>
         )}
         {!isSubpage && (
-          <>
+          <div className="headerIcons">
             <button
-              className="headerIconBtn headerIconPlayers"
+              className={"headerIconBtn" + (isAdmin ? " headerIconActive" : "")}
+              onClick={() => (isAdmin ? setShowSession(true) : setShowLogin(true))}
+              aria-label={isAdmin ? "Sessão de admin" : "Entrar como admin"}
+              title={isAdmin ? "Sessão de admin" : "Entrar como admin"}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z" />
+              </svg>
+            </button>
+            <button
+              className="headerIconBtn"
               onClick={() => openSubpage("jogadores")}
               aria-label="Jogadores"
               title="Jogadores"
@@ -1589,15 +1949,17 @@ function AppRoot() {
                 <path d="M3.5 21c0-4.7 3.8-7.5 8.5-7.5s8.5 2.8 8.5 7.5z" />
               </svg>
             </button>
-            <button
-              className="headerIconBtn headerIconRight"
-              onClick={() => openSubpage("config")}
-              aria-label="Configurações"
-              title="Configurações"
-            >
-              ⚙
-            </button>
-          </>
+            {isAdmin && (
+              <button
+                className="headerIconBtn"
+                onClick={() => openSubpage("config")}
+                aria-label="Configurações"
+                title="Configurações"
+              >
+                ⚙
+              </button>
+            )}
+          </div>
         )}
         <div className="wordmark">Futebol das Segundas</div>
       </header>
@@ -1626,38 +1988,40 @@ function AppRoot() {
       <main className="main">
         {tab === "jogadores" && (
           <section className="panel">
-            <div className="card">
-              <h2>Adicionar jogador</h2>
-              <div className="fieldRow">
-                <label className="avatarPicker" title="Escolher foto">
+            {isAdmin && (
+              <div className="card">
+                <h2>Adicionar jogador</h2>
+                <div className="fieldRow">
+                  <label className="avatarPicker" title="Escolher foto">
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="avatarPickerInput"
+                      onChange={(e) => handlePhotoFile(e, (url) => setNewPlayerPhoto(url))}
+                    />
+                    <PlayerAvatar photo={newPlayerPhoto} size={40} alt="" />
+                  </label>
                   <input
-                    type="file"
-                    accept="image/*"
-                    className="avatarPickerInput"
-                    onChange={(e) => handlePhotoFile(e, (url) => setNewPlayerPhoto(url))}
+                    className="input"
+                    placeholder="Nome do jogador"
+                    value={newPlayerName}
+                    onChange={(e) => setNewPlayerName(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && addPlayer()}
                   />
-                  <PlayerAvatar photo={newPlayerPhoto} size={40} alt="" />
-                </label>
-                <input
-                  className="input"
-                  placeholder="Nome do jogador"
-                  value={newPlayerName}
-                  onChange={(e) => setNewPlayerName(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && addPlayer()}
-                />
-                <label className="checkboxLabel">
-                  <input
-                    type="checkbox"
-                    checked={newPlayerGK}
-                    onChange={(e) => setNewPlayerGK(e.target.checked)}
-                  />
-                  Guarda-redes
-                </label>
-                <button className="btn btnPrimary" onClick={addPlayer}>
-                  Adicionar
-                </button>
+                  <label className="checkboxLabel">
+                    <input
+                      type="checkbox"
+                      checked={newPlayerGK}
+                      onChange={(e) => setNewPlayerGK(e.target.checked)}
+                    />
+                    Guarda-redes
+                  </label>
+                  <button className="btn btnPrimary" onClick={addPlayer}>
+                    Adicionar
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="card">
               <div className="cardHeaderRow">
@@ -1671,22 +2035,30 @@ function AppRoot() {
                   Mostrar inativos
                 </label>
               </div>
-              {players.length === 0 && <p className="emptyState">Ainda não há jogadores. Adiciona o primeiro acima.</p>}
+              {players.length === 0 && (
+                <p className="emptyState">
+                  {isAdmin ? "Ainda não há jogadores. Adiciona o primeiro acima." : "Ainda não há jogadores."}
+                </p>
+              )}
               <ul className="playerList">
                 {players
                   .filter((p) => showInactive || p.active !== false)
                   .map((p) => (
                     <li key={p.id} className={"playerRow" + (p.active === false ? " playerInactive" : "")}>
                       <div className="playerInfo">
-                        <label className="avatarPicker" title="Alterar foto">
-                          <input
-                            type="file"
-                            accept="image/*"
-                            className="avatarPickerInput"
-                            onChange={(e) => handlePhotoFile(e, (url) => updatePlayerPhoto(p.id, url))}
-                          />
+                        {isAdmin ? (
+                          <label className="avatarPicker" title="Alterar foto">
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="avatarPickerInput"
+                              onChange={(e) => handlePhotoFile(e, (url) => updatePlayerPhoto(p.id, url))}
+                            />
+                            <PlayerAvatar photo={p.photo} size={40} alt={p.name} />
+                          </label>
+                        ) : (
                           <PlayerAvatar photo={p.photo} size={40} alt={p.name} />
-                        </label>
+                        )}
                         <span className="playerName">
                           <span className="playerNameText">{p.name}</span>
                           {p.isGK && <span className="tagGK">GR</span>}
@@ -1694,42 +2066,44 @@ function AppRoot() {
                           {p.active === false && <span className="tagInactive">inativo</span>}
                         </span>
                       </div>
-                      <span className="playerActions">
-                        <label className="checkboxLabel">
-                          <input
-                            type="checkbox"
-                            checked={!!p.isInjured}
-                            onChange={() => toggleInjured(p.id)}
-                          />
-                          Lesionado
-                        </label>
-                        {p.photo && (
-                          <button className="btn btnGhost" onClick={() => updatePlayerPhoto(p.id, null)}>
-                            Remover foto
-                          </button>
-                        )}
-                        <button className="btn btnGhost" onClick={() => toggleGK(p.id)}>
-                          {p.isGK ? "Remover GR" : "Marcar GR"}
-                        </button>
-                        {p.active === false ? (
-                          <button className="btn btnGhost" onClick={() => toggleActive(p.id, true)}>
-                            Reativar
-                          </button>
-                        ) : confirmRemoveId === p.id ? (
-                          <>
-                            <button className="btn btnDanger" onClick={() => removePlayer(p.id)}>
-                              Confirmar
+                      {isAdmin && (
+                        <span className="playerActions">
+                          <label className="checkboxLabel">
+                            <input
+                              type="checkbox"
+                              checked={!!p.isInjured}
+                              onChange={() => toggleInjured(p.id)}
+                            />
+                            Lesionado
+                          </label>
+                          {p.photo && (
+                            <button className="btn btnGhost" onClick={() => updatePlayerPhoto(p.id, null)}>
+                              Remover foto
                             </button>
-                            <button className="btn btnGhost" onClick={() => setConfirmRemoveId(null)}>
-                              Cancelar
-                            </button>
-                          </>
-                        ) : (
-                          <button className="btn btnGhost" onClick={() => setConfirmRemoveId(p.id)}>
-                            Remover
+                          )}
+                          <button className="btn btnGhost" onClick={() => toggleGK(p.id)}>
+                            {p.isGK ? "Remover GR" : "Marcar GR"}
                           </button>
-                        )}
-                      </span>
+                          {p.active === false ? (
+                            <button className="btn btnGhost" onClick={() => toggleActive(p.id, true)}>
+                              Reativar
+                            </button>
+                          ) : confirmRemoveId === p.id ? (
+                            <>
+                              <button className="btn btnDanger" onClick={() => removePlayer(p.id)}>
+                                Confirmar
+                              </button>
+                              <button className="btn btnGhost" onClick={() => setConfirmRemoveId(null)}>
+                                Cancelar
+                              </button>
+                            </>
+                          ) : (
+                            <button className="btn btnGhost" onClick={() => setConfirmRemoveId(p.id)}>
+                              Remover
+                            </button>
+                          )}
+                        </span>
+                      )}
                     </li>
                   ))}
               </ul>
@@ -1741,9 +2115,11 @@ function AppRoot() {
           <section className="panel">
             <div className="cardHeaderRow">
               <h2>Jogos</h2>
-              <button className="btn btnPrimary" onClick={addGame}>
-                + Novo jogo
-              </button>
+              {isAdmin && (
+                <button className="btn btnPrimary" onClick={addGame}>
+                  + Novo jogo
+                </button>
+              )}
             </div>
 
             {sortedGames.length === 0 && <p className="emptyState">Ainda não há jogos registados.</p>}
@@ -1753,6 +2129,7 @@ function AppRoot() {
                 <GameCard
                   key={g.id}
                   game={g}
+                  isAdmin={isAdmin}
                   open={openGameId === g.id}
                   onToggleOpen={() => setOpenGameId(openGameId === g.id ? null : g.id)}
                   players={players}
@@ -2202,7 +2579,7 @@ function AppRoot() {
           </section>
         )}
 
-        {tab === "config" && (
+        {tab === "config" && isAdmin && (
           <section className="panel">
             <h2>Configurações do ranking</h2>
             <div className="card">
@@ -2288,9 +2665,38 @@ function AppRoot() {
                 </button>
               )}
             </div>
+
+            {isMaster && <AdminManager auth={auth} players={players} />}
           </section>
         )}
       </main>
+
+      {showLogin && <AdminLoginModal players={players} onLogin={adminLogin} onClose={() => setShowLogin(false)} />}
+
+      {showSession && auth && (
+        <div className="modalOverlay" onClick={() => setShowSession(false)}>
+          <div className="modalBox" onClick={(e) => e.stopPropagation()}>
+            <div className="modalHeaderRow">
+              <h3>Sessão de admin</h3>
+              <button className="modalCloseBtn" aria-label="Fechar" onClick={() => setShowSession(false)}>
+                ×
+              </button>
+            </div>
+            <p>
+              Entraste como <strong>{playerName(auth.playerId)}</strong>
+              <span className="tagRole">{ROLE_LABEL[auth.role]}</span>
+            </p>
+            <div className="modalActionsRow">
+              <button className="btn btnGhost" onClick={() => setShowSession(false)}>
+                Fechar
+              </button>
+              <button className="btn btnPrimary" onClick={adminLogout}>
+                Terminar sessão
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {enlargedPlayer && (
         <div className="lightboxOverlay" onClick={() => setEnlargedPlayer(null)}>
@@ -2334,6 +2740,7 @@ function AppRoot() {
 function GameCard(props) {
   const {
     game: g,
+    isAdmin,
     open,
       onToggleOpen,
       players,
@@ -2391,7 +2798,7 @@ function GameCard(props) {
       g.status === "votacao" && g.votingDeadline && new Date(g.votingDeadline).getTime() <= Date.now();
 
     function handlePlayerTap(pid) {
-      if (g.status !== "equipas") return;
+      if (g.status !== "equipas" || !isAdmin) return;
       if (!selectedSwap) {
         setSelectedSwap(pid);
         return;
@@ -2457,15 +2864,17 @@ function GameCard(props) {
 
         {open && (
           <div className="gameCardBody" onClick={(e) => e.stopPropagation()}>
-            <div className="fieldRow">
-              <LocalTextInput
-                className="input"
-                value={g.label}
-                onCommit={onUpdateLabel}
-                placeholder="Nome do jogo (por defeito é a data)"
-              />
-              <LocalTextInput className="input" type="date" value={g.date} onCommit={onUpdateDate} />
-            </div>
+            {isAdmin && (
+              <div className="fieldRow">
+                <LocalTextInput
+                  className="input"
+                  value={g.label}
+                  onCommit={onUpdateLabel}
+                  placeholder="Nome do jogo (por defeito é a data)"
+                />
+                <LocalTextInput className="input" type="date" value={g.date} onCommit={onUpdateDate} />
+              </div>
+            )}
 
             {g.status === "setup" && (
               <>
@@ -2477,6 +2886,7 @@ function GameCard(props) {
                         <input
                           type="checkbox"
                           checked={g.convocados.includes(p.id)}
+                          disabled={!isAdmin}
                           onChange={() => onToggleConvocado(p.id)}
                         />
                         <PlayerAvatar photo={p.photo} size={24} alt={p.name} />
@@ -2489,13 +2899,15 @@ function GameCard(props) {
                   {activePlayers.length === 0 && <p className="emptyState">Adiciona jogadores primeiro.</p>}
                 </ul>
                 {gkWarning && <p className="warningText">{gkWarning}</p>}
-                <button
-                  className="btn btnPrimary"
-                  disabled={g.convocados.length < 2}
-                  onClick={onGerarEquipas}
-                >
-                  Gerar equipas equilibradas
-                </button>
+                {isAdmin && (
+                  <button
+                    className="btn btnPrimary"
+                    disabled={g.convocados.length < 2}
+                    onClick={onGerarEquipas}
+                  >
+                    Gerar equipas equilibradas
+                  </button>
+                )}
               </>
             )}
 
@@ -2510,7 +2922,7 @@ function GameCard(props) {
                     playerName={playerName}
                     players={players}
                     rankingMap={rankingMap}
-                    editable={g.status === "equipas"}
+                    editable={g.status === "equipas" && isAdmin}
                     selectedSwap={selectedSwap}
                     onTapPlayer={handlePlayerTap}
                     onSwap={onSwap}
@@ -2522,13 +2934,13 @@ function GameCard(props) {
                     playerName={playerName}
                     players={players}
                     rankingMap={rankingMap}
-                    editable={g.status === "equipas"}
+                    editable={g.status === "equipas" && isAdmin}
                     selectedSwap={selectedSwap}
                     onTapPlayer={handlePlayerTap}
                     onSwap={onSwap}
                   />
                 </div>
-                {g.status === "equipas" && (
+                {g.status === "equipas" && isAdmin && (
                   <button className="btn btnPrimary" onClick={onGoToResultado}>
                     Registar resultado
                   </button>
@@ -2544,7 +2956,7 @@ function GameCard(props) {
                   <LocalNumberInput
                     className="input scoreInput"
                     min="0"
-                    disabled={g.status !== "jogo"}
+                    disabled={g.status !== "jogo" || !isAdmin}
                     value={g.score.a}
                     onCommit={(v) => onSetScore("a", v)}
                   />
@@ -2552,7 +2964,7 @@ function GameCard(props) {
                   <LocalNumberInput
                     className="input scoreInput"
                     min="0"
-                    disabled={g.status !== "jogo"}
+                    disabled={g.status !== "jogo" || !isAdmin}
                     value={g.score.b}
                     onCommit={(v) => onSetScore("b", v)}
                   />
@@ -2586,7 +2998,7 @@ function GameCard(props) {
                             <LocalNumberInput
                               className="input statInput"
                               min="0"
-                              disabled={g.status !== "jogo"}
+                              disabled={g.status !== "jogo" || !isAdmin}
                               value={(g.stats[pid] && g.stats[pid].goals) || 0}
                               onCommit={(v) => onSetStat(pid, "goals", v)}
                             />
@@ -2595,7 +3007,7 @@ function GameCard(props) {
                             <LocalNumberInput
                               className="input statInput"
                               min="0"
-                              disabled={g.status !== "jogo"}
+                              disabled={g.status !== "jogo" || !isAdmin}
                               value={(g.stats[pid] && g.stats[pid].assists) || 0}
                               onCommit={(v) => onSetStat(pid, "assists", v)}
                             />
@@ -2606,7 +3018,7 @@ function GameCard(props) {
                   </table>
                 </div>
 
-                {g.status === "jogo" && (
+                {g.status === "jogo" && isAdmin && (
                   <button className="btn btnPrimary" onClick={handleConfirmResultado}>
                     Confirmar resultado e abrir votação MVP (24h)
                   </button>
@@ -2776,12 +3188,14 @@ function GameCard(props) {
                                           Votar
                                         </button>
                                       )}
-                                      <button
-                                        className="btn btnGhost btnTiny removeSpectatorBtn"
-                                        onClick={() => onRemoveSpectator(pid)}
-                                      >
-                                        Remover
-                                      </button>
+                                      {isAdmin && (
+                                        <button
+                                          className="btn btnGhost btnTiny removeSpectatorBtn"
+                                          onClick={() => onRemoveSpectator(pid)}
+                                        >
+                                          Remover
+                                        </button>
+                                      )}
                                     </span>
                                   </li>
                                 );
@@ -2826,7 +3240,7 @@ function GameCard(props) {
                   </>
                 )}
 
-                {(g.status === "votacao" || g.status === "finalizado") && (
+                {(g.status === "votacao" || g.status === "finalizado") && isAdmin && (
                   <div className="gameFooterActions">
                     {g.status === "votacao" && (
                       <div className="footerActionRow">
@@ -2851,23 +3265,25 @@ function GameCard(props) {
               </>
             )}
 
-            <div className="dangerZone">
-              {confirmRemoveId === g.id ? (
-                <>
-                  <span>Apagar este jogo?</span>
-                  <button className="btn btnDanger" onClick={onRemoveGame}>
-                    Confirmar
+            {isAdmin && (
+              <div className="dangerZone">
+                {confirmRemoveId === g.id ? (
+                  <>
+                    <span>Apagar este jogo?</span>
+                    <button className="btn btnDanger" onClick={onRemoveGame}>
+                      Confirmar
+                    </button>
+                    <button className="btn btnGhost" onClick={() => setConfirmRemoveId(null)}>
+                      Cancelar
+                    </button>
+                  </>
+                ) : (
+                  <button className="btn btnGhost" onClick={() => setConfirmRemoveId(g.id)}>
+                    Apagar jogo
                   </button>
-                  <button className="btn btnGhost" onClick={() => setConfirmRemoveId(null)}>
-                    Cancelar
-                  </button>
-                </>
-              ) : (
-                <button className="btn btnGhost" onClick={() => setConfirmRemoveId(g.id)}>
-                  Apagar jogo
-                </button>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -2976,9 +3392,16 @@ html, body {
   position: relative;
 }
 
-.headerIconBtn {
+.headerIcons {
   position: absolute;
   top: 0.75rem;
+  right: 0.75rem;
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+
+.headerIconBtn {
   background: none;
   border: none;
   color: #93A399;
@@ -2986,10 +3409,21 @@ html, body {
   line-height: 1;
   padding: 0.35rem 0.5rem;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
 }
 .headerIconBtn:hover { color: #E8A33D; }
-.headerIconRight { right: 0.75rem; }
-.headerIconPlayers { right: 3.25rem; font-size: 1.4rem; }
+.headerIconActive { color: #E8A33D; }
+.tagRole {
+  margin-left: 0.5rem;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid #E8A33D;
+  border-radius: 999px;
+  color: #E8A33D;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+.pinInput { width: 8rem; flex: 0 0 auto; }
 
 .headerBackBtn {
   display: inline-flex;
@@ -3816,4 +4250,3 @@ html, body {
   .wordmark { font-size: 1.8rem; }
 }
 `;
-
